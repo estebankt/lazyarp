@@ -385,6 +385,34 @@ mod tests {
         assert_eq!(device.verdict().label(), "Printer");
     }
 
+    // What Avahi 0.9 answers to our direct questions, as received.
+    const AVAHI_SERVICES: &[u8] = b"\
+        \x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00\t_services\x07_dns-sd\x04_udp\
+        \x05local\x00\x00\x0c\x00\x01\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\n\x00\x0c\x04_\
+        ipp\x04_tcp\xc0#";
+    const AVAHI_PRINTER: &[u8] = b"\
+        \x00\x00\x84\x00\x00\x01\x00\x05\x00\x00\x00\x00\x04_ipp\x04_tcp\x05local\x00\
+        \x00\x0c\x00\x01\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\n\x00\x14\x11B\xc3\xbcro\
+        \xe2\x80\x99s Printer\xc0\x0c\xc0-\x00\x10\x00\x01\x00\x00\x00\n\x001\ttxtvers=1\
+        \x0fty=ACME Jet 400\x16product=(ACME Jet 400)\xc0-\x00!\x00\x01\x00\x00\x00\n\
+        \x00\x0d\x00\x00\x00\x00\x02w\x04acme\xc0\x16\xc0\x90\x00\x1c\x00\x01\x00\x00\
+        \x00\n\x00\x10\xfe\x80\x00\x00\x00\x00\x00\x00\x1c\xc3\xba\xff\xfei\x98\x1a\xc0\
+        \x90\x00\x01\x00\x01\x00\x00\x00\n\x00\x04\xc0\xa8\x01\t";
+
+    #[test]
+    fn a_printer_shared_by_a_real_avahi() {
+        let server = Ipv4Addr::new(192, 168, 1, 9);
+        let services = dns::parse(AVAHI_SERVICES).unwrap();
+        let (_, next_questions) = reader().read(&services, server);
+        assert_eq!(next_questions, ["_ipp._tcp.local"]);
+
+        let device = device_after(AVAHI_PRINTER, server, server);
+        assert_eq!(device.name(), Some("Büro’s Printer"));
+        assert_eq!(device.hostname(), Some("acme"));
+        assert_eq!(device.model.as_deref(), Some("ACME Jet 400"));
+        assert_eq!(device.verdict().label(), "Printer");
+    }
+
     #[test]
     fn asking_for_a_chromecast_does_not_make_you_one() {
         let known = ptr(

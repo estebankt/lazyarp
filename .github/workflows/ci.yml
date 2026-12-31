@@ -8,17 +8,18 @@ on:
 
 jobs:
   check:
-    name: Check, Lint, Test
-    runs-on: ubuntu-latest
+    name: Check, Lint, Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install libpcap
-        run: sudo apt-get install -y libpcap-dev
+      - uses: actions/checkout@v7
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -30,7 +31,14 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Tests
         run: cargo test
+
+      # Builds a network out of namespaces, which takes Linux and root.
+      - name: Scan a simulated network
+        if: runner.os == 'Linux'
+        run: |
+          cargo build
+          sudo python3 tests/network.py target/debug/lazyarp

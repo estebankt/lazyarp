@@ -10,131 +10,90 @@ jobs:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install libpcap
-        run: sudo apt-get install -y libpcap-dev
+      - uses: actions/checkout@v7
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - name: Package tarball
+      - name: Package tarball, .deb and .rpm
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          tar czf "lazyarp-${TAG}-x86_64-linux.tar.gz" \
-            -C target/release lazyarp \
-            LICENSE README.md
-
-      - name: Build .deb
-        run: |
-          cargo install cargo-deb
-          cargo deb --no-build
-
-      - name: Build .rpm
-        run: |
-          cargo install cargo-generate-rpm
-          cargo generate-rpm
+          mkdir dist
+          tar czf "dist/lazyarp-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" \
+            LICENSE README.md -C target/release lazyarp
+          cargo install --locked cargo-deb cargo-generate-rpm
+          cargo deb --no-build --output dist/
+          cargo generate-rpm --output dist/
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
-          path: |
-            lazyarp-*-x86_64-linux.tar.gz
-            target/debian/*.deb
-            target/generate-rpm/*.rpm
+          path: dist/
+          if-no-files-found: error
 
-  build-macos-arm:
-    name: Build macOS (Apple Silicon)
+  # GitHub phases out its Intel machines, so both are built on Apple Silicon.
+  build-macos:
+    name: Build macOS (${{ matrix.target }})
     runs-on: macos-latest
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-aarch64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.target }}-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release binary
-        run: cargo build --release
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package tarball
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          tar czf "lazyarp-${TAG}-aarch64-apple-darwin.tar.gz" \
-            -C target/release lazyarp \
-            LICENSE README.md
+          mkdir dist
+          tar czf "dist/lazyarp-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
+            LICENSE README.md -C target/${{ matrix.target }}/release lazyarp
 
-      - name: Upload macOS ARM artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: macos-aarch64
-          path: lazyarp-*-aarch64-apple-darwin.tar.gz
-
-  build-macos-x86:
-    name: Build macOS (Intel)
-    runs-on: macos-13
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-x86_64-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Package tarball
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          tar czf "lazyarp-${TAG}-x86_64-apple-darwin.tar.gz" \
-            -C target/release lazyarp \
-            LICENSE README.md
-
-      - name: Upload macOS Intel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-x86_64
-          path: lazyarp-*-x86_64-apple-darwin.tar.gz
+          name: macos-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
 
   release:
     name: Create GitHub Release
-    needs: [build-linux, build-macos-arm, build-macos-x86]
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
+          path: dist
           merge-multiple: true
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body: ${{ github.event.head_commit.message }}
-          files: |
-            lazyarp-*-x86_64-linux.tar.gz
-            lazyarp-*-aarch64-apple-darwin.tar.gz
-            lazyarp-*-x86_64-apple-darwin.tar.gz
-            *.deb
-            *.rpm
+          files: dist/*
+          fail_on_unmatched_files: true

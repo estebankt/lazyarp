@@ -4,7 +4,7 @@ use crate::app::{AppState, Mode, SharedState};
 use crate::device::Mac;
 use crate::ui::app_ui::render;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use std::io::Write;
 use std::net::Ipv4Addr;

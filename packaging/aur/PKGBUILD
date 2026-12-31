@@ -1,12 +1,14 @@
 # Maintainer: <name> <email>
 pkgname=lazyarp
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="ARP-based network scanner with a terminal UI"
 arch=('x86_64')
 url="https://github.com/estebankt/lazyarp"
 license=('MIT')
-depends=('libpcap')
+depends=('gcc-libs' 'glibc')
+optdepends=('wl-clipboard: copy addresses on Wayland'
+            'xclip: copy addresses on X11')
 source=("${pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${pkgname}-v${pkgver}-x86_64-linux.tar.gz")
 sha256sums=('SKIP')
 

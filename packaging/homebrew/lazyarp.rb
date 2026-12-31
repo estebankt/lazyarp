@@ -1,7 +1,7 @@
 class Lazyarp < Formula
   desc "ARP-based network scanner with a terminal UI"
   homepage "https://github.com/estebankt/lazyarp"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   on_macos do
@@ -20,10 +20,9 @@ class Lazyarp < Formula
 
   def caveats
     <<~EOS
-      lazyarp requires raw socket access. Run with sudo:
+      lazyarp works without privileges. As root it sends ARP requests itself,
+      which is faster on large networks:
         sudo lazyarp
-      Or grant the capability (Linux only):
-        sudo setcap cap_net_raw+eip #{opt_bin}/lazyarp
     EOS
   end
 

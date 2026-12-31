@@ -1,5 +1,5 @@
-use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 // Embedded at compile time — path is relative to this source file
 static OUI_CSV: &[u8] = include_bytes!("../../assets/oui.csv");
@@ -15,7 +15,7 @@ const VIRTUAL: &[(&[u8], &str)] = &[
 ];
 
 /// Global OUI map: 6-char uppercase hex prefix → vendor name
-static OUI_MAP: Lazy<HashMap<String, String>> = Lazy::new(|| {
+static OUI_MAP: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
     let mut map = HashMap::new();
     let mut reader = csv::Reader::from_reader(OUI_CSV);
     for result in reader.records() {
@@ -36,7 +36,7 @@ static OUI_MAP: Lazy<HashMap<String, String>> = Lazy::new(|| {
 
 /// Parse the table now rather than at the first lookup.
 pub fn preload() {
-    Lazy::force(&OUI_MAP);
+    LazyLock::force(&OUI_MAP);
 }
 
 /// Look up the vendor name for a MAC address.
