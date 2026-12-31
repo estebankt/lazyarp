@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -209,39 +209,47 @@ fn active_sweep(iface: &SelectedInterface, shared: &SharedState, hosts: &[Ipv4Ad
         Err(e) => return Err(e).context("can't open a raw socket"),
     };
 
-    // Send from a second thread: replies must be read while requests go out,
-    // or the socket's buffer overflows on big subnets.
+    // Sending, receiving and recording each have a thread. The socket's buffer
+    // holds less than one round of a /24, so whoever empties it can't wait for
+    // the others, or replies get lost.
     let answered = Mutex::new(HashSet::new());
     let sending = AtomicBool::new(true);
+    let (found, sightings) = mpsc::channel();
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
             let result = send_requests(tx.as_mut(), iface, hosts, &answered);
             sending.store(false, Ordering::Release);
-            result
+            result.context("can't send ARP requests")
+        });
+        let receiver = scope.spawn(|| {
+            // Owned by this thread, so that the channel closes when it ends.
+            let found = found;
+            while sending.load(Ordering::Acquire) {
+                match rx.next() {
+                    Ok(frame) => {
+                        let sender = parse_arp_sender(frame, iface);
+                        let Some((ip, mac)) =
+                            sender.filter(|(ip, _)| hosts.binary_search(ip).is_ok())
+                        else {
+                            continue;
+                        };
+                        answered.lock().unwrap().insert(ip);
+                        let at = Utc::now();
+                        let _ = found.send(Sighting { ip, mac, at });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(e) => return Err(e).context("can't receive"),
+                }
+            }
+            Ok(())
         });
 
         let mut reporter = Reporter::new(iface, shared);
-        let received = loop {
-            if !sending.load(Ordering::Acquire) {
-                break Ok(());
-            }
-            match rx.next() {
-                Ok(frame) => {
-                    let Some((ip, mac)) = parse_arp_sender(frame, iface) else {
-                        continue;
-                    };
-                    if hosts.binary_search(&ip).is_ok() {
-                        answered.lock().unwrap().insert(ip);
-                        let at = Utc::now();
-                        reporter.report(vec![Sighting { ip, mac, at }]);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
-                Err(e) => break Err(e).context("can't receive"),
-            }
-        };
-        let sent = sender.join().expect("ARP sender panicked");
-        received.and(sent.context("can't send ARP requests"))
+        while let Ok(first) = sightings.recv() {
+            reporter.report(std::iter::once(first).chain(sightings.try_iter()).collect());
+        }
+        let received = receiver.join().expect("ARP receiver panicked");
+        received.and(sender.join().expect("ARP sender panicked"))
     })
 }
 
