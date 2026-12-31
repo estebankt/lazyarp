@@ -69,7 +69,7 @@ As root it switches to active mode and sends the ARP requests itself. That is fa
 sudo setcap cap_net_raw+ep "$(command -v lazyarp)"
 ```
 
-With `sudo`, the list of known devices ends up in root's home directory instead of yours.
+With `sudo`, the list of known devices ends up in root's home directory instead of yours. The status line at the bottom shows which mode is in use.
 
 ## Keys
 

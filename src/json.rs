@@ -74,11 +74,7 @@ fn report(state: &AppState) -> Report<'_> {
         time: Utc::now(),
         interface: &state.iface.name,
         subnet: state.iface.subnet(),
-        mode: if state.passive_mode {
-            "passive"
-        } else {
-            "active"
-        },
+        mode: state.scan_mode(),
         devices: devices
             .filter(|d| d.status == DeviceStatus::Active)
             .map(|d| entry(d, state.is_new(d)))

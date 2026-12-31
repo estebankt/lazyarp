@@ -22,10 +22,8 @@ pub fn render_status(f: &mut Frame, state: &AppState, area: Rect) {
         Span::raw(" lazyarp"),
         scan_status,
         Span::raw(format!("{} ", state.iface.name)).gray(),
+        format!("({}) ", state.scan_mode()).cyan(),
     ];
-    if state.passive_mode {
-        title.push("(passive) ".cyan());
-    }
     if !state.port_scans_on {
         title.push("(no port scans) ".cyan());
     }

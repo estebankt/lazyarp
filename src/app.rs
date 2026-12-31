@@ -211,6 +211,15 @@ impl AppState {
         }
     }
 
+    /// What this kind of scan is called, on screen and in `--json`.
+    pub fn scan_mode(&self) -> &'static str {
+        if self.passive_mode {
+            "passive"
+        } else {
+            "active"
+        }
+    }
+
     /// The devices that match the filter, sorted by IP, with inactive ones last.
     pub fn visible_devices(&self) -> Vec<&Device> {
         let mut devices: Vec<&Device> = self

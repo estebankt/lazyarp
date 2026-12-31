@@ -179,6 +179,16 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_names_the_scan_mode() {
+        let mut state = state();
+        for (passive_mode, label) in [(false, "(active)"), (true, "(passive)")] {
+            state.passive_mode = passive_mode;
+            let rows = screen(&mut state, 80, 24);
+            assert!(rows.iter().any(|row| row.contains(label)), "{rows:#?}");
+        }
+    }
+
+    #[test]
     fn help_fits_80_by_24() {
         let mut state = state();
         state.mode = Mode::Help;
