@@ -33,6 +33,29 @@ ARP-based network scanner with a terminal UI. Think Fing, but keyboard-driven an
 - Filters by name, type, vendor, address or `new`, and copies addresses to the clipboard.
 - Prints a single scan as JSON for scripts.
 
+## Install
+
+Download the file for your system from the [latest release](https://github.com/estebankt/lazyarp/releases/latest), then:
+
+```bash
+# Debian 13, Ubuntu 24.04 or newer
+sudo apt install ./lazyarp_*_amd64.deb
+
+# Fedora
+sudo dnf install ./lazyarp-*.x86_64.rpm
+
+# other Linux systems and macOS
+tar xzf lazyarp-v*.tar.gz lazyarp
+sudo mkdir -p /usr/local/bin
+sudo install lazyarp /usr/local/bin/
+```
+
+- The Linux files are for x86_64. On systems such as Debian 12 and Ubuntu 22.04, use the archive. It prints a warning about `GLIBC_2.39` there, which you can ignore.
+- On Arch Linux, you can also run `makepkg -si` in `packaging/aur`, which makes a package out of the archive.
+- macOS may block the program if you downloaded it with a browser, because it isn't signed with an Apple certificate. Building it yourself avoids that.
+
+Copying to the clipboard needs `wl-clipboard` on Wayland, and `xclip` or `xsel` on X11.
+
 ## Build
 
 You need [Rust](https://rustup.rs) 1.88 or newer and nothing else.
@@ -44,8 +67,6 @@ cargo install --path .     # puts lazyarp into ~/.cargo/bin
 cargo build --release
 ./target/release/lazyarp
 ```
-
-Copying to the clipboard needs `wl-clipboard` on Wayland, and `xclip` or `xsel` on X11.
 
 ## Run
 
