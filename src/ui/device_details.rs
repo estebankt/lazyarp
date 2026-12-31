@@ -1,10 +1,11 @@
+use super::local_time;
 use super::text::wrap;
 use crate::app::AppState;
 use crate::device::{Device, DeviceStatus, DeviceType, PortScan};
 use crate::network::port_scanner::port_service;
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style, Stylize},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
@@ -12,33 +13,31 @@ use ratatui::{
 
 const LABEL_WIDTH: usize = 11;
 
+/// How many reasons to show for a type.
+const MAX_REASONS: usize = 4;
+
 pub fn render_device_details(f: &mut Frame, state: &AppState, area: Rect) {
-    let block = Block::default()
-        .title(" Device Details ")
+    let block = Block::new()
+        .title(" Details ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue));
+        .border_style(Style::new().fg(Color::Blue));
     let inner = block.inner(area);
 
-    let Some(device) = state.selected_device() else {
-        let paragraph = Paragraph::new("No device selected.\n\nUse j/k to navigate the list.")
-            .block(block)
-            .style(Style::default().fg(Color::DarkGray));
-        f.render_widget(paragraph, area);
-        return;
+    let mut lines = match state.selected_device() {
+        Some(device) => describe(device, state.is_new(device), usize::from(inner.width)),
+        None => vec![Line::from(" No device selected").dark_gray()],
     };
-
-    let mut lines = describe(device, usize::from(inner.width));
-    lines.push(Line::default());
-    lines.push(
-        Line::from(" j/k=move  y=copy IP  /=filter  r=rescan  Enter=ports  C=clear  q=quit")
-            .dark_gray()
-            .dim(),
-    );
+    let height = usize::from(inner.height);
+    if lines.len() > height && height > 0 {
+        lines.truncate(height - 1);
+        lines.push(Line::from(" …").dark_gray());
+    }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// Everything we know about a device, for a pane of the given width.
-fn describe(device: &Device, width: usize) -> Vec<Line<'static>> {
+/// Everything we know about a device, the most important things first, for a
+/// pane of the given width.
+fn describe(device: &Device, is_new: bool, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut row = |label: &str, value: &str, style: Style| {
         let value_width = width.saturating_sub(LABEL_WIDTH + 2);
@@ -50,14 +49,32 @@ fn describe(device: &Device, width: usize) -> Vec<Line<'static>> {
             ]));
         }
     };
-    let plain = Style::default().fg(Color::White);
-    let quiet = Style::default().fg(Color::Gray);
+    let plain = Style::new().white();
+    let quiet = Style::new().gray();
 
-    row(
-        "Name",
-        device.name().unwrap_or("—"),
-        plain.add_modifier(Modifier::BOLD),
-    );
+    row("Name", device.name().unwrap_or("—"), plain.bold());
+
+    let verdict = device.verdict();
+    let type_style = match verdict.kind {
+        DeviceType::Unknown => Style::new().dark_gray(),
+        _ => Style::new().yellow(),
+    };
+    row("Type", &verdict.label(), type_style);
+    if !verdict.reasons.is_empty() {
+        let shown = verdict.reasons.len().min(MAX_REASONS);
+        let mut reasons = verdict.reasons[..shown].join(", ");
+        if verdict.reasons.len() > shown {
+            reasons += &format!(", and {} more", verdict.reasons.len() - shown);
+        }
+        row("Why", &reasons, quiet);
+    }
+    if let Some(os) = device.os() {
+        row("System", os, plain);
+    }
+    if let Some(model) = &device.model {
+        row("Model", model, plain);
+    }
+
     let role = match (device.is_gateway, device.is_this_machine) {
         (true, _) => " (gateway)",
         (_, true) => " (this machine)",
@@ -78,60 +95,43 @@ fn describe(device: &Device, width: usize) -> Vec<Line<'static>> {
     if let Some(hostname) = device.hostname() {
         row("Hostname", hostname, plain);
     }
-    if let Some(model) = &device.model {
-        row("Model", model, plain);
-    }
 
-    let verdict = device.verdict();
-    let type_color = match verdict.kind {
-        DeviceType::Unknown => Color::DarkGray,
-        _ => Color::Yellow,
-    };
-    row("Type", &verdict.label(), Style::default().fg(type_color));
-    if !verdict.reasons.is_empty() {
-        row("Why", &verdict.reasons.join(", "), quiet);
-    }
-    if let Some(os) = device.os() {
-        row("System", os, plain);
-    }
-
-    let last_seen = device.last_seen.format("%H:%M:%S UTC");
+    let last_seen = local_time(device.last_seen);
     match device.status {
-        DeviceStatus::Active => row("Status", "● Active", Style::default().fg(Color::Green)),
-        DeviceStatus::Inactive => row("Status", "○ Inactive", Style::default().fg(Color::Red)),
+        DeviceStatus::Active => row("Online", &last_seen, Style::new().green()),
+        DeviceStatus::Inactive => row("Last seen", &last_seen, Style::new().red()),
     }
-    row("Last seen", &last_seen.to_string(), plain);
-    if !device.services.is_empty() {
-        let services: Vec<&str> = device.services.iter().map(|s| short_service(s)).collect();
-        row("Services", &services.join(", "), quiet);
+    let first_seen = local_time(device.first_seen);
+    match is_new {
+        true => row(
+            "First seen",
+            &format!("{first_seen} NEW"),
+            Style::new().magenta(),
+        ),
+        false => row("First seen", &first_seen, quiet),
+    }
+
+    let ports = match device.open_ports.as_deref() {
+        None => "not scanned (press Enter)".to_string(),
+        Some([]) => "none found".to_string(),
+        Some(ports) => {
+            let describe = |port: &u16| format!("{port} {}", port_service(*port));
+            ports.iter().map(describe).collect::<Vec<_>>().join(", ")
+        }
+    };
+    match (device.port_scan, &device.open_ports) {
+        (PortScan::Requested | PortScan::Running, _) => {
+            row("Open ports", "scanning…", Style::new().yellow());
+        }
+        (_, Some(_)) => row("Open ports", &ports, plain),
+        (_, None) => row("Open ports", &ports, Style::new().dark_gray()),
     }
     if let Some(banner) = &device.http_banner {
         row("Web server", banner, quiet);
     }
-
-    lines.push(Line::default());
-    lines.extend(describe_ports(device));
-    lines
-}
-
-fn describe_ports(device: &Device) -> Vec<Line<'static>> {
-    let mut header = vec![Span::raw(" "), Span::raw("Open ports").underlined()];
-    if device.port_scan != PortScan::Idle {
-        header.push(Span::raw("  scanning…").yellow().dim());
-    }
-    let mut lines = vec![Line::from(header)];
-    match device.open_ports.as_deref() {
-        None if device.port_scan == PortScan::Idle => {
-            lines.push(Line::from(" Not scanned yet (Enter to scan)").dark_gray());
-        }
-        None => {}
-        Some([]) => lines.push(Line::from(" None found").dark_gray()),
-        Some(ports) => lines.extend(ports.iter().map(|port| {
-            Line::from(vec![
-                Span::raw(format!(" {port:>5}")).green().bold(),
-                Span::raw(format!("  {}", port_service(*port))).white(),
-            ])
-        })),
+    if !device.services.is_empty() {
+        let services: Vec<&str> = device.services.keys().map(|s| short_service(s)).collect();
+        row("Services", &services.join(", "), quiet);
     }
     lines
 }
@@ -162,15 +162,15 @@ mod tests {
             &[("ty".to_string(), "ACME 400".to_string())],
         ));
         device.finish_port_scan(vec![80, 9100], None);
-        let lines = text(&describe(&device, 60)).join("\n");
+        let lines = text(&describe(&device, false, 60)).join("\n");
         for expected in [
             " Name       Office Printer",
-            " Model      ACME 400",
             " Type       Printer",
             " Why        called \"Office Printer\", announces printing",
             "            (IPP), port 9100 open",
+            " Model      ACME 400",
+            " Open ports 80 HTTP, 9100 Raw printing",
             " Services   ipp",
-            "  9100  Raw printing",
         ] {
             assert!(lines.contains(expected), "no {expected:?} in\n{lines}");
         }
@@ -184,7 +184,7 @@ mod tests {
             services: ["_googlecast._tcp".to_string(), "_ipp._tcp".to_string()].into(),
             ..Finding::default()
         });
-        for line in text(&describe(&device, 38)) {
+        for line in text(&describe(&device, true, 38)) {
             assert!(cells(&line) <= 38, "{line:?}");
         }
     }

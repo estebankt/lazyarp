@@ -7,6 +7,8 @@ Usage: lazyarp [OPTIONS]
 
 Options:
   -i, --interface <NAME>  Scan the network on this interface
+      --no-port-scan      Scan a device's ports only when you press Enter
+      --json              Scan once, print the devices as JSON and exit
       --list-interfaces   List the interfaces that can be scanned and exit
   -h, --help              Print help
   -V, --version           Print version
@@ -15,6 +17,8 @@ Options:
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     pub interface: Option<String>,
+    pub no_port_scan: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,6 +45,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                     None => return Err(format!("{name} needs an interface name")),
                 }
             }
+            "--no-port-scan" => options.no_port_scan = true,
+            "--json" => options.json = true,
             "--list-interfaces" => return Ok(Command::ListInterfaces),
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -64,6 +70,7 @@ mod tests {
     fn on_interface(name: &str) -> Result<Command, String> {
         Ok(Command::Run(Options {
             interface: Some(name.to_string()),
+            ..Options::default()
         }))
     }
 
@@ -79,6 +86,20 @@ mod tests {
         assert_eq!(parse_words("--interface=eth0"), on_interface("eth0"));
         assert!(parse_words("--interface").is_err());
         assert!(parse_words("--interface=").is_err());
+    }
+
+    #[test]
+    fn flags_combine() {
+        let options = Options {
+            interface: Some("eth0".to_string()),
+            no_port_scan: true,
+            json: true,
+        };
+        assert_eq!(
+            parse_words("--json -i eth0 --no-port-scan"),
+            Ok(Command::Run(options))
+        );
+        assert!(parse_words("--json=yes").is_err());
     }
 
     #[test]

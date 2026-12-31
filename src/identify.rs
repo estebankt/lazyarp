@@ -6,6 +6,7 @@
 
 use crate::device::DeviceType::{self, *};
 use crate::device::{Evidence, Finding, Name, Source};
+use chrono::Utc;
 
 type Kinds = &'static [(DeviceType, u8)];
 
@@ -17,44 +18,40 @@ const IPADOS: Option<&str> = Some("iPadOS");
 const TVOS: Option<&str> = Some("tvOS");
 const ANDROID: Option<&str> = Some("Android");
 
-fn evidence(source: Source, reason: &str, kinds: Kinds, os: Option<&'static str>) -> Vec<Evidence> {
+fn evidence(
+    source: Source,
+    reason: &str,
+    kinds: &[(DeviceType, u8)],
+    os: Option<&str>,
+) -> Vec<Evidence> {
     kinds
         .iter()
         .map(|&(kind, weight)| Evidence {
             source,
             reason: reason.to_string(),
             kind: Some(kind),
-            os,
+            os: os.map(String::from),
             weight,
+            at: Utc::now(),
         })
         .collect()
 }
 
 // --- The network ---
 
-pub fn gateway() -> Evidence {
-    Evidence {
-        source: Source::Network,
-        reason: "default gateway".to_string(),
-        kind: Some(Router),
-        os: None,
-        weight: 100,
-    }
+pub fn gateway() -> Vec<Evidence> {
+    let reason = "default gateway";
+    evidence(Source::Network, reason, &[(Router, 100)], None)
 }
 
-pub fn this_machine() -> Evidence {
-    Evidence {
-        source: Source::Network,
-        reason: "this machine".to_string(),
-        kind: Some(Computer),
-        os: match std::env::consts::OS {
-            "linux" => LINUX,
-            "macos" => MACOS,
-            "windows" => WINDOWS,
-            _ => None,
-        },
-        weight: 85,
-    }
+pub fn this_machine() -> Vec<Evidence> {
+    let os = match std::env::consts::OS {
+        "linux" => LINUX,
+        "macos" => MACOS,
+        "windows" => WINDOWS,
+        _ => None,
+    };
+    evidence(Source::Network, "this machine", &[(Computer, 85)], os)
 }
 
 pub fn from_private_mac() -> Vec<Evidence> {
@@ -401,13 +398,17 @@ pub fn from_model(model: &str) -> Vec<Evidence> {
     let reason = format!("model {model}");
     match apple_model(model) {
         Some((kinds, os)) => evidence(Source::Name, &reason, kinds, os),
+        // Amazon's models: "AFTMM" is a Fire TV Stick, for example.
+        None if model.starts_with("AFT") => {
+            evidence(Source::Name, &reason, &[(SmartTV, 90)], Some("Fire OS"))
+        }
         None => from_text(model, &reason),
     }
 }
 
 /// Apple's model identifiers, such as "iPhone14,2" or "Mac14,2".
 fn apple_model(model: &str) -> Option<(Kinds, Option<&'static str>)> {
-    // Not Macs: file servers on Linux use this to get a nice icon in Finder.
+    // Not Macs: file servers on Linux use these to get a nice icon in Finder.
     if model.starts_with("Xserve") || model.starts_with("RackMac") {
         return Some((&[(Nas, 60)], None));
     }
@@ -441,16 +442,10 @@ fn from_text(text: &str, reason: &str) -> Vec<Evidence> {
 
     let phrases = PHRASES.iter().filter(|(p, ..)| compact.contains(p));
     let words = WORDS.iter().filter(|(w, ..)| has_word(w));
-    let best = phrases.chain(words).max_by_key(|(_, _, weight, _)| weight);
-    best.map(|&(_, kind, weight, os)| Evidence {
-        source: Source::Name,
-        reason: reason.to_string(),
-        kind: Some(kind),
-        os,
-        weight,
-    })
-    .into_iter()
-    .collect()
+    match phrases.chain(words).max_by_key(|(_, _, weight, _)| weight) {
+        Some(&(_, kind, weight, os)) => evidence(Source::Name, reason, &[(kind, weight)], os),
+        None => Vec::new(),
+    }
 }
 
 /// Whether a name was made up by a machine (a serial number, MAC or UUID) or
@@ -794,15 +789,17 @@ mod tests {
 
     #[test]
     fn windows_default_names_reveal_the_system() {
-        let os = |name| from_name(name).iter().filter_map(|e| e.os).next();
-        assert_eq!(os("DESKTOP-AB12CD3"), WINDOWS);
-        assert_eq!(os("LAPTOP-AB12CD34"), WINDOWS);
-        assert_eq!(os("laptop-of-ana"), None);
+        let is_windows = |name| from_name(name).iter().any(|e| e.os.as_deref() == WINDOWS);
+        assert!(is_windows("DESKTOP-AB12CD3"));
+        assert!(is_windows("LAPTOP-AB12CD34"));
+        assert!(!is_windows("laptop-of-ana"));
     }
 
     #[test]
-    fn apple_models() {
+    fn models() {
         for (model, expected) in [
+            ("AFTMM", SmartTV),
+            ("ACME LaserJet 400", Printer),
             ("iPhone14,2", Phone),
             ("iPad13,1", Tablet),
             ("Mac14,2", Computer),
@@ -844,7 +841,9 @@ mod tests {
     #[test]
     fn smb_alone_does_not_mean_windows() {
         assert!(from_ports(&[445]).iter().all(|e| e.os.is_none()));
-        assert!(from_ports(&[3389]).iter().any(|e| e.os == WINDOWS));
+        assert!(from_ports(&[3389])
+            .iter()
+            .any(|e| e.os.as_deref() == WINDOWS));
     }
 
     #[test]

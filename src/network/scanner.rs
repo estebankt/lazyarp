@@ -67,11 +67,6 @@ pub async fn run_scanner(iface: SelectedInterface, shared: SharedState, mode: Sc
 
     loop {
         let sweep = shared.update(|s| s.begin_sweep());
-        shared.log(format!(
-            "Sweep #{sweep} started on {} ({} addresses)",
-            iface.name,
-            hosts.len()
-        ));
 
         let result = match mode {
             ScanMode::Active => {
@@ -89,7 +84,7 @@ pub async fn run_scanner(iface: SelectedInterface, shared: SharedState, mode: Sc
                 s.record_sightings(&[this_machine(&iface)]);
                 s.finish_sweep();
                 let active = s.active_count();
-                s.push_log(format!("Sweep #{sweep} complete: {active} devices online"));
+                s.push_routine_log(format!("Sweep #{sweep} complete: {active} devices online"));
             }
             Err(e) => {
                 s.abandon_sweep();

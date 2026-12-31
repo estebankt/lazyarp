@@ -273,6 +273,12 @@ impl SelectedInterface {
         u32::from(ip) & mask == u32::from(self.ip) & mask
     }
 
+    /// The subnet as text, such as "192.168.1.0/24".
+    pub fn subnet(&self) -> String {
+        let network = u32::from(self.ip) & subnet_mask(self.prefix_len);
+        format!("{}/{}", Ipv4Addr::from(network), self.prefix_len)
+    }
+
     /// Every other address in the subnet of the given size around our own.
     pub fn neighbours(&self, prefix_len: u8) -> Vec<Ipv4Addr> {
         subnet_hosts(self.ip, prefix_len)

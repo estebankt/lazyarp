@@ -83,12 +83,9 @@ async fn scan_device(shared: SharedState, mac: Mac, ip: Ipv4Addr) {
 
     shared.update(|s| {
         // The list may have been cleared in the meantime.
-        let Some(device) = s.devices.get_mut(&mac) else {
-            return;
-        };
-        let count = open_ports.len();
-        device.finish_port_scan(open_ports, http_banner);
-        s.push_log(format!("Port scan {ip}: {count} open port(s)"));
+        if let Some(device) = s.devices.get_mut(&mac) {
+            device.finish_port_scan(open_ports, http_banner);
+        }
     });
 }
 

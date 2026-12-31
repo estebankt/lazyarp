@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(device.name(), Some("Living Room"));
         assert_eq!(device.model.as_deref(), Some("Chromecast"));
         assert_eq!(device.verdict().label(), "Smart TV");
-        assert!(device.services.contains("_googlecast._tcp"));
+        assert!(device.services.contains_key("_googlecast._tcp"));
     }
 
     #[test]

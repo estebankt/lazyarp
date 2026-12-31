@@ -8,7 +8,8 @@
 use crate::identify;
 use crate::oui::lookup::lookup_vendor;
 use chrono::{DateTime, Utc};
-use std::collections::BTreeSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 pub type Mac = [u8; 6];
@@ -21,7 +22,7 @@ pub enum DeviceStatus {
     Inactive,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DeviceType {
     #[default]
     Unknown,
@@ -79,7 +80,7 @@ impl DeviceType {
 }
 
 /// Where a piece of evidence comes from.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Source {
     /// Its place in the network, such as being the gateway.
     Network,
@@ -91,15 +92,17 @@ pub enum Source {
 }
 
 /// One reason to think that a device is of some type or runs some system.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub source: Source,
     /// Shown to the user, for example "IPP service".
     pub reason: String,
     pub kind: Option<DeviceType>,
-    pub os: Option<&'static str>,
+    pub os: Option<String>,
     /// How convincing this is on its own, in percent. 100 settles it.
     pub weight: u8,
+    /// When we last saw this.
+    pub at: DateTime<Utc>,
 }
 
 /// The conclusion from all evidence.
@@ -161,7 +164,7 @@ fn weigh(evidence: &[Evidence]) -> Verdict {
 
 /// A name and how much it is worth: the better its source, the more. Names
 /// that a machine made up, such as serial numbers, are worth nothing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Name {
     pub text: String,
     pub worth: u8,
@@ -217,11 +220,13 @@ impl Finding {
 /// Where a device stands with the port scanner.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum PortScan {
+    /// Not scanned since the program started.
     #[default]
-    Idle,
+    Due,
     /// Asked for with `Enter`; starts as soon as there is a free slot.
     Requested,
     Running,
+    Done,
 }
 
 #[derive(Debug, Clone)]
@@ -235,15 +240,18 @@ pub struct Device {
     pub is_gateway: bool,
     pub is_this_machine: bool,
     pub status: DeviceStatus,
+    pub first_seen: DateTime<Utc>,
     pub last_seen: DateTime<Utc>,
     /// Number of the last sweep that saw this device.
     pub last_sweep: u64,
     pub missed_sweeps: u8,
+    /// The name the user gave it here.
+    pub custom_name: Option<String>,
     hostname: Option<Name>,
     friendly_name: Option<Name>,
     pub model: Option<String>,
-    /// mDNS service types, such as "_ipp._tcp".
-    pub services: BTreeSet<String>,
+    /// mDNS service types, such as "_ipp._tcp", and when we last heard of them.
+    pub services: BTreeMap<String, DateTime<Utc>>,
     pub port_scan: PortScan,
     /// Open ports, or `None` until the first scan finishes.
     pub open_ports: Option<Vec<u16>>,
@@ -254,7 +262,8 @@ pub struct Device {
 impl Device {
     pub fn new(ip: Ipv4Addr, mac: Mac) -> Self {
         let vendor = lookup_vendor(&mac);
-        let mut device = Device {
+        let now = Utc::now();
+        Device {
             ip,
             seen_ips: vec![ip],
             mac,
@@ -262,14 +271,16 @@ impl Device {
             is_gateway: false,
             is_this_machine: false,
             status: DeviceStatus::Active,
-            last_seen: Utc::now(),
+            first_seen: now,
+            last_seen: now,
             last_sweep: 0,
             missed_sweeps: 0,
+            custom_name: None,
             hostname: None,
             friendly_name: None,
             model: None,
-            services: BTreeSet::new(),
-            port_scan: PortScan::Idle,
+            services: BTreeMap::new(),
+            port_scan: PortScan::Due,
             open_ports: None,
             http_banner: None,
             evidence: match &vendor {
@@ -278,19 +289,17 @@ impl Device {
                 None => Vec::new(),
             },
             vendor,
-        };
-        device.weigh_names();
-        device
+        }
     }
 
     pub fn mark_gateway(&mut self) {
         self.is_gateway = true;
-        self.add_evidence(identify::gateway());
+        self.replace_evidence(Source::Network, identify::gateway());
     }
 
     pub fn mark_this_machine(&mut self, hostname: Option<&str>) {
         self.is_this_machine = true;
-        self.add_evidence(identify::this_machine());
+        self.replace_evidence(Source::Network, identify::this_machine());
         self.learn(Finding {
             hostname: hostname.map(|name| Name::new(name, 100)),
             ..Finding::default()
@@ -318,7 +327,9 @@ impl Device {
             }
             self.vendor.get_or_insert(manufacturer);
         }
-        self.services.extend(finding.services);
+        let now = Utc::now();
+        self.services
+            .extend(finding.services.into_iter().map(|s| (s, now)));
         for evidence in finding.evidence {
             self.add_evidence(evidence);
         }
@@ -329,11 +340,21 @@ impl Device {
         self.replace_evidence(Source::Ports, identify::from_ports(&open_ports));
         self.open_ports = Some(open_ports);
         self.http_banner = http_banner.map(|b| clean(&b));
-        self.port_scan = PortScan::Idle;
+        self.port_scan = PortScan::Done;
+    }
+
+    /// Set or remove the name the user gives it.
+    pub fn rename(&mut self, name: Option<String>) {
+        self.custom_name = name.map(|n| clean(&n)).filter(|n| !n.is_empty());
+        self.weigh_names();
     }
 
     fn weigh_names(&mut self) {
-        let names = [self.friendly_name(), self.short_hostname()];
+        let names = [
+            self.custom_name.as_deref(),
+            self.friendly_name(),
+            self.short_hostname(),
+        ];
         let mut evidence: Vec<_> = names
             .into_iter()
             .flatten()
@@ -367,9 +388,9 @@ impl Device {
         weigh(&self.evidence)
     }
 
-    pub fn os(&self) -> Option<&'static str> {
+    pub fn os(&self) -> Option<&str> {
         let with_os = self.evidence.iter().filter(|e| e.os.is_some());
-        with_os.max_by_key(|e| e.weight)?.os
+        with_os.max_by_key(|e| e.weight)?.os.as_deref()
     }
 
     pub fn hostname(&self) -> Option<&str> {
@@ -383,7 +404,9 @@ impl Device {
     /// The best name we have, unless a machine made it up.
     pub fn name(&self) -> Option<&str> {
         let is_telling = |name: &Option<Name>| name.as_ref().is_some_and(|n| n.worth > 0);
-        if is_telling(&self.friendly_name) {
+        if self.custom_name.is_some() {
+            self.custom_name.as_deref()
+        } else if is_telling(&self.friendly_name) {
             self.friendly_name()
         } else if is_telling(&self.hostname) {
             self.short_hostname()
@@ -395,6 +418,11 @@ impl Device {
     /// What to call it in a list: its name, or at least its model.
     pub fn title(&self) -> Option<&str> {
         self.name().or(self.model.as_deref())
+    }
+
+    /// What to call it in a sentence, even if we know next to nothing.
+    pub fn label(&self) -> &str {
+        self.title().unwrap_or(self.vendor_label())
     }
 
     /// The hostname without its domain. The domain says something about the
@@ -413,8 +441,95 @@ impl Device {
     }
 }
 
+/// What to remember of a device after the program ends. The rest follows from
+/// this or has to be found out again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownDevice {
+    pub mac: String,
+    pub ip: Ipv4Addr,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub hostname: Option<Name>,
+    #[serde(default)]
+    pub friendly_name: Option<Name>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub services: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub open_ports: Option<Vec<u16>>,
+    #[serde(default)]
+    pub http_banner: Option<String>,
+    /// What it said about itself.
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+}
+
+impl KnownDevice {
+    pub fn new(device: &Device) -> Self {
+        let own_words = |e: &&Evidence| matches!(e.source, Source::Mdns | Source::Upnp);
+        KnownDevice {
+            mac: device.mac_str.clone(),
+            ip: device.ip,
+            first_seen: device.first_seen,
+            last_seen: device.last_seen,
+            vendor: device.vendor.clone(),
+            hostname: device.hostname.clone(),
+            friendly_name: device.friendly_name.clone(),
+            model: device.model.clone(),
+            services: device.services.clone(),
+            open_ports: device.open_ports.clone(),
+            http_banner: device.http_banner.clone(),
+            evidence: device.evidence.iter().filter(own_words).cloned().collect(),
+        }
+    }
+}
+
+impl Device {
+    /// Add what an earlier run knew. Anything found out since then wins.
+    pub fn recall(&mut self, known: KnownDevice) {
+        self.first_seen = self.first_seen.min(known.first_seen);
+        let fresh_names = [
+            std::mem::replace(&mut self.hostname, known.hostname),
+            std::mem::replace(&mut self.friendly_name, known.friendly_name),
+        ];
+        let [hostname, friendly_name] = fresh_names;
+        let services = std::mem::replace(&mut self.services, known.services);
+        self.services.extend(services);
+        for evidence in known.evidence {
+            if !self.evidence.iter().any(|e| e.reason == evidence.reason) {
+                self.evidence.push(evidence);
+            }
+        }
+        if self.open_ports.is_none() {
+            self.replace_evidence(
+                Source::Ports,
+                identify::from_ports(known.open_ports.as_deref().unwrap_or_default()),
+            );
+            self.open_ports = known.open_ports;
+            self.http_banner = known.http_banner;
+        }
+        self.learn(Finding {
+            hostname,
+            friendly_name,
+            manufacturer: known.vendor,
+            model: known.model,
+            ..Finding::default()
+        });
+    }
+}
+
 pub fn format_mac(mac: &Mac) -> String {
     mac.map(|octet| format!("{octet:02X}")).join(":")
+}
+
+pub fn parse_mac(text: &str) -> Option<Mac> {
+    let octets = text.split(':').map(|octet| u8::from_str_radix(octet, 16));
+    let octets: Vec<u8> = octets.collect::<Result<_, _>>().ok()?;
+    octets.try_into().ok()
 }
 
 /// Phones and laptops make up a different MAC for every network they join.
@@ -444,6 +559,7 @@ mod tests {
             kind: Some(kind),
             os: None,
             weight,
+            at: Utc::now(),
         }
     }
 
@@ -632,6 +748,66 @@ mod tests {
         });
         device.mark_gateway();
         assert_eq!(device.verdict().label(), "Router");
+    }
+
+    #[test]
+    fn a_name_from_the_user_beats_all_others() {
+        let mut device = Device::example();
+        device.learn(named("Chromecast", 95));
+        device.rename(Some(" Bedroom printer ".to_string()));
+        assert_eq!(device.name(), Some("Bedroom printer"));
+        assert_eq!(device.verdict().kind, DeviceType::Printer);
+        device.rename(Some("  ".to_string()));
+        assert_eq!(device.name(), Some("Chromecast"));
+        assert_eq!(device.verdict().kind, DeviceType::SmartTV);
+    }
+
+    #[test]
+    fn a_known_device_comes_back_as_it_was() {
+        let mut device = Device::example();
+        device.learn(Finding {
+            hostname: Some(Name::new("printer.lan", 40)),
+            manufacturer: Some("ACME".to_string()),
+            model: Some("ACME 400".to_string()),
+            services: ["_ipp._tcp".to_string()].into(),
+            evidence: vec![mdns("printing", DeviceType::Printer, 75)],
+            ..named("Office", 35)
+        });
+        device.finish_port_scan(vec![9100], Some("httpd".to_string()));
+
+        let mut recalled = Device::example();
+        recalled.recall(KnownDevice::new(&device));
+        assert_eq!(recalled.verdict(), device.verdict());
+        assert_eq!(recalled.name(), Some("Office"));
+        assert_eq!(recalled.vendor, device.vendor);
+        assert_eq!(recalled.first_seen, device.first_seen);
+        assert_eq!(recalled.port_scan, PortScan::Due);
+        assert_eq!(KnownDevice::new(&recalled).services, device.services);
+    }
+
+    #[test]
+    fn fresh_facts_win_over_remembered_ones() {
+        let mut old = Device::example();
+        old.learn(named("Office", 35));
+        old.learn(with_hostname("old.lan"));
+        old.finish_port_scan(vec![22], None);
+
+        let mut device = Device::example();
+        device.learn(named("Kitchen", 35));
+        device.finish_port_scan(vec![80], None);
+        device.recall(KnownDevice::new(&old));
+        assert_eq!(device.name(), Some("Kitchen"));
+        assert_eq!(device.hostname(), Some("old.lan"));
+        assert_eq!(device.open_ports, Some(vec![80]));
+    }
+
+    #[test]
+    fn mac_addresses_round_trip() {
+        let mac = [0, 0x1B, 0xFF, 1, 2, 0xA0];
+        assert_eq!(parse_mac(&format_mac(&mac)), Some(mac));
+        for bad in ["", "00:1B", "00:1B:FF:01:02:A0:00", "0G:00:00:00:00:00"] {
+            assert_eq!(parse_mac(bad), None, "{bad}");
+        }
     }
 
     #[test]

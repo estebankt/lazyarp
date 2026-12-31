@@ -2,18 +2,23 @@ mod app;
 mod cli;
 mod device;
 mod identify;
+mod json;
+mod memory;
 mod network;
 mod oui;
 mod tui;
 mod ui;
 
 use app::{AppState, SharedState};
+use memory::Store;
 use network::interface::{
     can_open_raw_socket, describe_interfaces, own_hostname, select_interface,
 };
 use network::scanner::{run_scanner, ScanMode};
 use network::{mdns, port_scanner, rdns, ssdp};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1);
@@ -71,6 +76,14 @@ async fn run(options: cli::Options) -> anyhow::Result<()> {
 
     let mut state = AppState::new(iface.clone(), mode == ScanMode::Passive);
     state.own_hostname = own_hostname();
+    state.port_scans_on = !options.no_port_scan;
+    let store = Arc::new(Store::open());
+    match store.load() {
+        Ok(memory) => state.remember(memory),
+        Err(e) if options.json => eprintln!("lazyarp: {e:#}"),
+        Err(e) => state.push_log(format!("No devices from earlier: {e:#}")),
+    }
+
     let shared = SharedState::new(state);
     tokio::spawn(run_scanner(iface.clone(), shared.clone(), mode));
     tokio::spawn(mdns::run_mdns(shared.clone(), iface.clone()));
@@ -78,5 +91,34 @@ async fn run(options: cli::Options) -> anyhow::Result<()> {
     tokio::spawn(rdns::run_reverse_dns(shared.clone(), iface));
     tokio::spawn(port_scanner::run_port_scans(shared.clone()));
 
-    tui::run(shared).await
+    if options.json {
+        json::print_scan(&shared).await?;
+    } else {
+        tokio::spawn(save_regularly(shared.clone(), store.clone()));
+        tui::run(shared.clone()).await?;
+    }
+    let update = shared.lock().to_save();
+    if let Err(e) = store.save(update) {
+        // Only a warning: the scan itself went well.
+        eprintln!("lazyarp: {e:#}");
+    }
+    Ok(())
+}
+
+/// Save soon after the first sweep, then now and then, and when asked to. The
+/// final save happens at the end; this one is for when we don't get there.
+async fn save_regularly(shared: SharedState, store: Arc<Store>) {
+    let mut pause = Duration::from_secs(20);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = shared.save_requested() => {}
+        }
+        pause = Duration::from_secs(300);
+        let (update, store) = (shared.lock().to_save(), store.clone());
+        let result = tokio::task::spawn_blocking(move || store.save(update)).await;
+        if let Ok(Err(e)) = result {
+            shared.log(format!("Can't save the device list: {e:#}"));
+        }
+    }
 }

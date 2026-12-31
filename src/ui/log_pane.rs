@@ -1,65 +1,64 @@
-use crate::app::{AppState, ScanStatus};
+//! The status line at the bottom and the full log.
+
+use super::local_time;
+use crate::app::{AppState, LogEntry, ScanStatus};
 use ratatui::{
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
 
-pub fn render_log_pane(f: &mut Frame, state: &AppState, area: Rect) {
-    let scan_indicator = match state.scan_status {
-        ScanStatus::Scanning => Span::styled(
-            " [SCANNING] ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        ScanStatus::Done => Span::styled(" [DONE] ", Style::default().fg(Color::Green)),
-        ScanStatus::Failed => Span::styled(" [FAILED] ", Style::default().fg(Color::Red)),
-        ScanStatus::Idle => Span::styled(" [IDLE] ", Style::default().fg(Color::DarkGray)),
+/// What is going on, and the latest message.
+pub fn render_status(f: &mut Frame, state: &AppState, area: Rect) {
+    let scan_status = match state.scan_status {
+        ScanStatus::Scanning => " SCANNING ".yellow().bold(),
+        ScanStatus::Done => " DONE ".green(),
+        ScanStatus::Failed => " FAILED ".red(),
+        ScanStatus::Idle => " STARTING ".dark_gray(),
     };
-
-    let mode_tag = if state.passive_mode {
-        Span::styled(" (passive) ", Style::default().fg(Color::Cyan))
-    } else {
-        Span::raw("")
-    };
-
-    let title = Line::from(vec![
-        Span::raw(" lazyarp "),
-        scan_indicator,
-        Span::styled(
-            format!(" iface: {} ", state.iface.name),
-            Style::default().fg(Color::Gray),
-        ),
-        mode_tag,
-    ]);
-
-    let block = Block::default()
-        .title(title)
+    let mut title = vec![
+        Span::raw(" lazyarp"),
+        scan_status,
+        Span::raw(format!("{} ", state.iface.name)).gray(),
+    ];
+    if state.passive_mode {
+        title.push("(passive) ".cyan());
+    }
+    if !state.port_scans_on {
+        title.push("(no port scans) ".cyan());
+    }
+    let block = Block::new()
+        .title(Line::from(title))
+        .title_bottom(Line::from(" ? help  / filter  q quit ").right_aligned())
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(Style::new().fg(Color::DarkGray));
+    let message = state.logs.last().map(describe).unwrap_or_default();
+    f.render_widget(Paragraph::new(message).block(block), area);
+}
 
-    // Show the last log entry
-    let content = if let Some(entry) = state.logs.last() {
-        let ts = entry.timestamp.format("%H:%M:%S").to_string();
-        Line::from(vec![
-            Span::styled(
-                format!("[{ts}] "),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::DIM),
-            ),
-            Span::styled(entry.message.clone(), Style::default().fg(Color::White)),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "Starting…",
-            Style::default().fg(Color::DarkGray),
-        ))
-    };
+/// The log, scrolled up by some lines. Returns how far up it goes.
+pub fn render_log(f: &mut Frame, logs: &[LogEntry], area: Rect, scrolled: usize) -> usize {
+    let block = Block::new()
+        .title(" Log ")
+        .title_bottom(Line::from(" j/k scroll  Esc close ").right_aligned())
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Blue));
+    let height = usize::from(block.inner(area).height);
+    let max_scroll = logs.len().saturating_sub(height);
+    let end = logs.len() - scrolled.min(max_scroll);
+    let lines: Vec<Line> = logs[end.saturating_sub(height)..end]
+        .iter()
+        .map(describe)
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    max_scroll
+}
 
-    let paragraph = Paragraph::new(content).block(block);
-    f.render_widget(paragraph, area);
+fn describe(entry: &LogEntry) -> Line<'_> {
+    Line::from(vec![
+        Span::raw(format!("{} ", local_time(entry.timestamp))).dark_gray(),
+        Span::raw(&entry.message).white(),
+    ])
 }
