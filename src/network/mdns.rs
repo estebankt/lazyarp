@@ -50,14 +50,11 @@ fn classify_mdns_service(service: &str) -> Option<(DeviceType, Option<&'static s
 
 /// Background task: listens for mDNS announcements on the local network and
 /// updates device hostname, type, and OS hint in shared state.
-pub async fn run_mdns_listener(state: SharedState, iface_ip: Ipv4Addr) {
+pub async fn run_mdns_listener(shared: SharedState, iface_ip: Ipv4Addr) {
     let socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
         Ok(s) => s,
         Err(e) => {
-            state
-                .lock()
-                .await
-                .push_log(format!("mDNS: socket creation failed: {e}"));
+            shared.log(format!("mDNS: socket creation failed: {e}"));
             return;
         }
     };
@@ -66,10 +63,7 @@ pub async fn run_mdns_listener(state: SharedState, iface_ip: Ipv4Addr) {
 
     let bind_addr: SocketAddr = format!("0.0.0.0:{MDNS_PORT}").parse().unwrap();
     if let Err(e) = socket.bind(&bind_addr.into()) {
-        state
-            .lock()
-            .await
-            .push_log(format!("mDNS: bind failed (port {MDNS_PORT}): {e}"));
+        shared.log(format!("mDNS: bind failed (port {MDNS_PORT}): {e}"));
         return;
     }
 
@@ -81,26 +75,17 @@ pub async fn run_mdns_listener(state: SharedState, iface_ip: Ipv4Addr) {
     let udp = match UdpSocket::from_std(std_socket) {
         Ok(s) => s,
         Err(e) => {
-            state
-                .lock()
-                .await
-                .push_log(format!("mDNS: tokio socket failed: {e}"));
+            shared.log(format!("mDNS: tokio socket failed: {e}"));
             return;
         }
     };
 
     if let Err(e) = udp.join_multicast_v4(MDNS_MULTICAST_ADDR, iface_ip) {
-        state
-            .lock()
-            .await
-            .push_log(format!("mDNS: multicast join failed: {e}"));
+        shared.log(format!("mDNS: multicast join failed: {e}"));
         return;
     }
 
-    state
-        .lock()
-        .await
-        .push_log("mDNS listener started".to_string());
+    shared.log("mDNS listener started".to_string());
 
     let mut buf = [0u8; 4096];
     loop {
@@ -154,8 +139,10 @@ pub async fn run_mdns_listener(state: SharedState, iface_ip: Ipv4Addr) {
             continue;
         }
 
-        let mut s = state.lock().await;
-        if let Some(device) = s.devices.values_mut().find(|d| d.ip == src_ip) {
+        shared.update(|s| {
+            let Some(device) = s.device_at_mut(src_ip) else {
+                return;
+            };
             if hostname.is_some() && device.hostname.is_none() {
                 device.hostname = hostname;
             }
@@ -172,7 +159,7 @@ pub async fn run_mdns_listener(state: SharedState, iface_ip: Ipv4Addr) {
                     }
                 }
             }
-        }
+        });
     }
 }
 

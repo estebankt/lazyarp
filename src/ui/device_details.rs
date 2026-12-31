@@ -1,4 +1,4 @@
-use crate::app::{AppState, DeviceStatus};
+use crate::app::{AppState, DeviceStatus, PortScan};
 use crate::network::port_scanner::port_service;
 use ratatui::{
     layout::Rect,
@@ -82,6 +82,19 @@ pub fn render_device_details(f: &mut Frame, state: &AppState, area: Rect) {
         ]),
     ];
 
+    let other_ips: Vec<String> = device
+        .seen_ips
+        .iter()
+        .filter(|ip| **ip != device.ip)
+        .map(|ip| ip.to_string())
+        .collect();
+    if !other_ips.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("  Also at    : ", Style::default().fg(Color::Gray)),
+            Span::styled(other_ips.join(", "), Style::default().fg(Color::White)),
+        ]));
+    }
+
     // mDNS services
     if !device.mdns_services.is_empty() {
         lines.push(Line::from(vec![
@@ -102,38 +115,46 @@ pub fn render_device_details(f: &mut Frame, state: &AppState, area: Rect) {
     }
 
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+    let mut ports_header = vec![Span::styled(
         "  Open Ports",
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::UNDERLINED),
-    )));
-
-    if !device.port_scan_done {
-        lines.push(Line::from(Span::styled(
-            "  Scanning…",
+    )];
+    if device.port_scan != PortScan::Idle {
+        ports_header.push(Span::styled(
+            "  scanning…",
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::DIM),
-        )));
-    } else if device.open_ports.is_empty() {
-        lines.push(Line::from(Span::styled(
+        ));
+    }
+    lines.push(Line::from(ports_header));
+
+    match &device.open_ports {
+        None if device.port_scan == PortScan::Idle => lines.push(Line::from(Span::styled(
+            "  Not scanned yet (Enter to scan)",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        None => {}
+        Some(ports) if ports.is_empty() => lines.push(Line::from(Span::styled(
             "  None detected",
             Style::default().fg(Color::DarkGray),
-        )));
-    } else {
-        for &port in &device.open_ports {
-            let svc = port_service(port);
-            lines.push(Line::from(vec![
-                Span::styled("  ", Style::default()),
-                Span::styled(
-                    format!("{port:5}"),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("  {svc}"), Style::default().fg(Color::White)),
-            ]));
+        ))),
+        Some(ports) => {
+            for &port in ports {
+                let svc = port_service(port);
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(
+                        format!("{port:5}"),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("  {svc}"), Style::default().fg(Color::White)),
+                ]));
+            }
         }
     }
 

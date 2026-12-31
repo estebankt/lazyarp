@@ -16,6 +16,7 @@ pub fn render_log_pane(f: &mut Frame, state: &AppState, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         ScanStatus::Done => Span::styled(" [DONE] ", Style::default().fg(Color::Green)),
+        ScanStatus::Failed => Span::styled(" [FAILED] ", Style::default().fg(Color::Red)),
         ScanStatus::Idle => Span::styled(" [IDLE] ", Style::default().fg(Color::DarkGray)),
     };
 

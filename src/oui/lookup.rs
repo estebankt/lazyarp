@@ -25,6 +25,11 @@ static OUI_MAP: Lazy<HashMap<String, String>> = Lazy::new(|| {
     map
 });
 
+/// Parse the table now rather than at the first lookup.
+pub fn preload() {
+    Lazy::force(&OUI_MAP);
+}
+
 /// Look up the vendor name for a MAC address.
 /// `mac` should be a 6-byte array.
 pub fn lookup_vendor(mac: &[u8; 6]) -> Option<String> {

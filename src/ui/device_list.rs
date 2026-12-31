@@ -1,4 +1,4 @@
-use crate::app::{AppState, DeviceStatus};
+use crate::app::{AppState, DeviceStatus, Mode};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -10,7 +10,7 @@ use ratatui::{
 pub fn render_device_list(f: &mut Frame, state: &AppState, area: Rect) {
     let devices = state.visible_devices();
 
-    let title = if state.filter_mode {
+    let title = if state.mode == Mode::Filter {
         format!(" Devices [/{}] ", state.filter)
     } else if state.filter.is_empty() {
         format!(" Devices ({}) ", devices.len())
@@ -75,7 +75,7 @@ pub fn render_device_list(f: &mut Frame, state: &AppState, area: Rect) {
         .highlight_symbol("> ");
 
     let mut list_state = ListState::default();
-    list_state.select(state.selected_index);
+    list_state.select(state.selected_index());
 
     f.render_stateful_widget(list, area, &mut list_state);
 }

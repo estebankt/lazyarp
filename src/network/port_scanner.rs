@@ -1,7 +1,9 @@
-use crate::app::DeviceType;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use crate::app::{DeviceType, Mac, PortScan, SharedState};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// Common ports to check with their service names.
@@ -27,40 +29,72 @@ pub const COMMON_PORTS: &[(u16, &str)] = &[
     (62078, "lockdownd-legacy"),
 ];
 
-const CONNECT_TIMEOUT_MS: u64 = 500;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Scan the common ports on the given IP address concurrently.
-/// Returns a sorted list of open port numbers.
-pub async fn scan_ports(ip: Ipv4Addr) -> Vec<u16> {
-    let mut handles = Vec::new();
+/// How many devices are scanned at the same time.
+const MAX_PARALLEL_SCANS: usize = 4;
 
-    for &(port, _) in COMMON_PORTS {
-        let handle = tokio::spawn(async move {
-            let addr = SocketAddr::new(std::net::IpAddr::V4(ip), port);
-            let connect_timeout = Duration::from_millis(CONNECT_TIMEOUT_MS);
-
-            // Use blocking TCP connect in a blocking thread to avoid runtime blocking
-            let open = tokio::task::spawn_blocking(move || {
-                TcpStream::connect_timeout(&addr, connect_timeout).is_ok()
-            })
-            .await
-            .unwrap_or(false);
-
-            if open {
-                Some(port)
-            } else {
-                None
+/// Scans devices as the state asks for it, until the app exits.
+pub async fn run_port_scans(shared: SharedState) {
+    let mut changes = shared.subscribe();
+    let mut running = JoinSet::new();
+    loop {
+        while running.len() < MAX_PARALLEL_SCANS {
+            let Some((mac, ip)) = shared.lock().next_port_scan() else {
+                break;
+            };
+            shared.announce_change();
+            running.spawn(scan_device(shared.clone(), mac, ip));
+        }
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
             }
-        });
-        handles.push(handle);
-    }
-
-    let mut open_ports = Vec::new();
-    for h in handles {
-        if let Ok(Some(port)) = h.await {
-            open_ports.push(port);
+            Some(_) = running.join_next() => {}
         }
     }
+}
+
+async fn scan_device(shared: SharedState, mac: Mac, ip: Ipv4Addr) {
+    let open_ports = scan_ports(ip).await;
+    let http_port = [80, 8080].into_iter().find(|p| open_ports.contains(p));
+    let http_banner = match http_port {
+        Some(port) => grab_http_banner(ip, port).await,
+        None => None,
+    };
+
+    shared.update(|s| {
+        // The list may have been cleared in the meantime.
+        let Some(device) = s.devices.get_mut(&mac) else {
+            return;
+        };
+        let known_type = device.device_type.clone();
+        device.device_type = infer_device_type(&open_ports, Some(known_type));
+        if device.os_hint.is_none() {
+            device.os_hint = infer_os_hint(&open_ports, device.vendor.as_deref());
+        }
+        if http_banner.is_some() {
+            device.http_banner = http_banner;
+        }
+        let count = open_ports.len();
+        device.open_ports = Some(open_ports);
+        device.port_scan = PortScan::Idle;
+        s.push_log(format!("Port scan {ip}: {count} open port(s)"));
+    });
+}
+
+/// Try the common ports concurrently. Returns the open ones in order.
+async fn scan_ports(ip: Ipv4Addr) -> Vec<u16> {
+    let mut attempts = JoinSet::new();
+    for &(port, _) in COMMON_PORTS {
+        attempts.spawn(async move {
+            let connection = timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await;
+            matches!(connection, Ok(Ok(_))).then_some(port)
+        });
+    }
+    let mut open_ports: Vec<u16> = attempts.join_all().await.into_iter().flatten().collect();
     open_ports.sort();
     open_ports
 }
@@ -76,7 +110,7 @@ pub fn port_service(port: u16) -> &'static str {
 
 /// Infer device type from open ports.
 /// Checks in priority order; falls back to vendor_hint if no ports match.
-pub fn infer_device_type(open_ports: &[u16], vendor_hint: Option<DeviceType>) -> DeviceType {
+fn infer_device_type(open_ports: &[u16], vendor_hint: Option<DeviceType>) -> DeviceType {
     // iOS lockdownd — near-certain iPhone/iPad
     if open_ports.contains(&62078) || open_ports.contains(&49152) {
         return DeviceType::Phone;
@@ -106,7 +140,7 @@ pub fn infer_device_type(open_ports: &[u16], vendor_hint: Option<DeviceType>) ->
 }
 
 /// Infer OS from open ports and optional vendor string.
-pub fn infer_os_hint(open_ports: &[u16], vendor: Option<&str>) -> Option<String> {
+fn infer_os_hint(open_ports: &[u16], vendor: Option<&str>) -> Option<String> {
     let vendor_lower = vendor.unwrap_or("").to_lowercase();
 
     if open_ports.contains(&62078) || open_ports.contains(&49152) {
@@ -128,15 +162,11 @@ pub fn infer_os_hint(open_ports: &[u16], vendor: Option<&str>) -> Option<String>
 }
 
 /// Attempt an HTTP GET on the given port and return the Server: header value.
-pub async fn grab_http_banner(ip: Ipv4Addr, port: u16) -> Option<String> {
-    let addr = format!("{ip}:{port}");
-    let mut stream = timeout(
-        Duration::from_millis(500),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await
-    .ok()?
-    .ok()?;
+async fn grab_http_banner(ip: Ipv4Addr, port: u16) -> Option<String> {
+    let mut stream = timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port)))
+        .await
+        .ok()?
+        .ok()?;
 
     let request = format!("GET / HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
     timeout(

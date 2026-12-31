@@ -1,247 +1,242 @@
-use crate::app::{DeviceStatus, SharedState};
-use crate::network::interface::{subnet_hosts, SelectedInterface};
-use crate::oui::lookup::{lookup_vendor, vendor_device_hint};
-use pnet_datalink::{self, Channel, Config, MacAddr};
+//! Finding the devices on the subnet, over and over.
+
+use crate::app::{Mac, SharedState, Sighting};
+use crate::network::interface::{pnet_interface, SelectedInterface};
+use crate::network::neighbors::{read_neighbors, Neighbor};
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use pnet_datalink::{Channel, Config, DataLinkSender, MacAddr};
 use pnet_packet::arp::{ArpHardwareTypes, ArpOperations, ArpPacket, MutableArpPacket};
 use pnet_packet::ethernet::{EtherTypes, EthernetPacket, MutableEthernetPacket};
 use pnet_packet::Packet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
 
-const SWEEP_INTERVAL_SECS: u64 = 30;
-const LISTEN_DURATION_SECS: u64 = 3;
-const MISSED_SWEEPS_THRESHOLD: u8 = 2;
-const PASSIVE_PROBE_WAIT_SECS: u64 = 2;
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy)]
+/// Send this many packets, then pause: a burst of broadcasts gets lost on Wi-Fi.
+const BURST: usize = 32;
+const BURST_PAUSE: Duration = Duration::from_millis(10);
+
+/// Largest subnet for each mode. The kernel's neighbour table holds about a
+/// thousand entries, so passive sweeps go in batches and take much longer.
+const ACTIVE_MIN_PREFIX: u8 = 16;
+const PASSIVE_MIN_PREFIX: u8 = 20;
+const PASSIVE_BATCH: usize = 256;
+
+/// Dozing phones often miss the first request, so ask twice.
+const ARP_ROUNDS: usize = 2;
+const ARP_ROUND_WAIT: Duration = Duration::from_millis(1500);
+
+/// The kernel waits 5 s before it re-checks an old entry and then asks for up
+/// to 3 s, so give it that long to make up its mind.
+#[cfg(target_os = "linux")]
+const PASSIVE_TIMEOUT: Duration = Duration::from_secs(9);
+#[cfg(not(target_os = "linux"))]
+const PASSIVE_TIMEOUT: Duration = Duration::from_secs(3);
+const PASSIVE_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScanMode {
+    /// Send ARP requests ourselves. Needs a raw socket.
     Active,
+    /// Make the kernel send them, by sending UDP to every address.
     Passive,
 }
 
-/// Main scanner loop — runs forever until the app exits.
-pub async fn run_scanner(iface: SelectedInterface, state: SharedState, mode: ScanMode) {
-    // Clone the notify handle before entering the loop
-    let rescan_notify = {
-        let s = state.lock().await;
-        Arc::clone(&s.rescan_notify)
+/// Sweeps the subnet until the app exits.
+pub async fn run_scanner(iface: SelectedInterface, shared: SharedState, mode: ScanMode) {
+    let min_prefix = match mode {
+        ScanMode::Active => ACTIVE_MIN_PREFIX,
+        ScanMode::Passive => PASSIVE_MIN_PREFIX,
     };
+    let prefix = iface.prefix_len.max(min_prefix);
+    if prefix != iface.prefix_len {
+        shared.log(format!(
+            "The /{} subnet is too big to sweep; scanning the /{prefix} around {}",
+            iface.prefix_len, iface.ip
+        ));
+    }
+    let hosts = iface.neighbours(prefix);
 
     loop {
-        match mode {
-            ScanMode::Active => {
-                let iface_clone = iface.clone();
-                let state_clone = Arc::clone(&state);
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = arp_sweep(iface_clone, state_clone) {
-                        eprintln!("ARP sweep error: {e}");
-                    }
-                })
-                .await
-                .ok();
-            }
-            ScanMode::Passive => {
-                passive_sweep(&iface, Arc::clone(&state)).await;
-            }
-        }
-
-        // Wait for either the interval or a manual rescan trigger
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(SWEEP_INTERVAL_SECS)) => {}
-            _ = rescan_notify.notified() => {
-                // Manual rescan requested via `r` key
-            }
-        }
-    }
-}
-
-async fn passive_sweep(iface: &SelectedInterface, state: SharedState) {
-    let hosts = subnet_hosts(iface.ip, iface.prefix_len);
-    if hosts.is_empty() {
-        return;
-    }
-
-    {
-        let mut s = state.lock().await;
-        s.scan_status = crate::app::ScanStatus::Scanning;
-        s.sweep_count += 1;
-        let sweep = s.sweep_count;
-        s.push_log(format!(
-            "Sweep #{sweep} (passive) started on {} ({} hosts)",
+        let sweep = shared.update(|s| s.begin_sweep());
+        shared.log(format!(
+            "Sweep #{sweep} started on {} ({} addresses)",
             iface.name,
             hosts.len()
         ));
-        for device in s.devices.values_mut() {
-            device.missed_sweeps += 1;
-            if device.missed_sweeps >= MISSED_SWEEPS_THRESHOLD {
-                device.status = DeviceStatus::Inactive;
+
+        let result = match mode {
+            ScanMode::Active => {
+                let (iface, shared, hosts) = (iface.clone(), shared.clone(), hosts.clone());
+                tokio::task::spawn_blocking(move || active_sweep(&iface, &shared, &hosts))
+                    .await
+                    .unwrap_or_else(|e| Err(e.into()))
             }
+            ScanMode::Passive => passive_sweep(&iface, &shared, &hosts).await,
+        };
+
+        shared.update(|s| match result {
+            Ok(()) => {
+                s.finish_sweep();
+                let active = s.active_count();
+                s.push_log(format!("Sweep #{sweep} complete: {active} devices online"));
+            }
+            Err(e) => {
+                s.abandon_sweep();
+                s.push_log(format!("Sweep #{sweep} failed: {e:#}"));
+            }
+        });
+
+        tokio::select! {
+            _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            _ = shared.rescan_requested() => {}
         }
     }
+}
 
-    udp_probe_subnet(&hosts).await;
-    tokio::time::sleep(Duration::from_secs(PASSIVE_PROBE_WAIT_SECS)).await;
+async fn passive_sweep(
+    iface: &SelectedInterface,
+    shared: &SharedState,
+    hosts: &[Ipv4Addr],
+) -> Result<()> {
+    let mut reported = HashSet::new();
 
-    let iface_name = iface.name.clone();
-    let entries =
-        tokio::task::spawn_blocking(move || crate::network::arp_cache::read_arp_cache(&iface_name))
-            .await
-            .unwrap_or_default();
+    for batch in hosts.chunks(PASSIVE_BATCH) {
+        for burst in batch.chunks(BURST) {
+            // A packet stays in the socket's send buffer until ARP settles.
+            // One socket for all would fill up and stall for seconds.
+            let socket = UdpSocket::bind((iface.ip, 0))
+                .await
+                .context("can't open a UDP socket")?;
+            for host in burst {
+                // The packet doesn't matter, only the ARP request it triggers.
+                let _ = socket.send_to(&[0], (*host, 1)).await;
+            }
+            tokio::time::sleep(BURST_PAUSE).await;
+        }
 
-    {
-        let mut s = state.lock().await;
-        for (src_ip, src_mac) in entries {
-            let vendor = lookup_vendor(&src_mac);
-            let entry = s.devices.entry(src_mac).or_insert_with(|| {
-                let mut d = crate::app::Device::new(src_ip, src_mac, vendor.clone());
-                if let Some(v) = vendor.as_deref() {
-                    if let Some(hint) = vendor_device_hint(v) {
-                        d.device_type = hint;
-                    }
+        let deadline = Instant::now() + PASSIVE_TIMEOUT;
+        loop {
+            let neighbors = read_neighbors(iface).context("can't read the neighbour table")?;
+            let mut waiting = false;
+            let mut sightings = Vec::new();
+            for (ip, neighbor) in neighbors {
+                if batch.binary_search(&ip).is_err() {
+                    continue;
                 }
-                d
-            });
-            entry.ip = src_ip;
-            entry.status = DeviceStatus::Active;
-            entry.last_seen = chrono::Utc::now();
-            entry.missed_sweeps = 0;
-            if entry.vendor.is_none() {
-                entry.vendor = vendor;
+                match neighbor {
+                    Neighbor::Confirmed { mac, age } => {
+                        if reported.insert((ip, mac)) {
+                            let at = Utc::now() - age;
+                            sightings.push(Sighting { ip, mac, at });
+                        }
+                    }
+                    Neighbor::Pending => waiting = true,
+                    Neighbor::Unreachable => {}
+                }
             }
-        }
-        s.clamp_selection();
-        s.scan_status = crate::app::ScanStatus::Done;
-        let count = s.devices.len();
-        s.push_log(format!("Passive sweep complete — {count} devices found"));
-    }
-}
-
-async fn udp_probe_subnet(hosts: &[Ipv4Addr]) {
-    if let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-        for host in hosts {
-            let addr = SocketAddr::new(IpAddr::V4(*host), 1);
-            // Fire and forget — ICMP port-unreachable responses are expected
-            let _ = socket.send_to(&[0u8], addr).await;
+            if !sightings.is_empty() {
+                shared.update(|s| s.record_sightings(&sightings));
+            }
+            if !waiting || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(PASSIVE_POLL).await;
         }
     }
+    Ok(())
 }
 
-fn arp_sweep(
-    iface: SelectedInterface,
-    state: SharedState,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Find the pnet NetworkInterface that matches our selected interface name
-    let interfaces = pnet_datalink::interfaces();
-    let net_iface = interfaces
-        .into_iter()
-        .find(|i| i.name == iface.name)
-        .ok_or("Interface not found")?;
-
+fn active_sweep(iface: &SelectedInterface, shared: &SharedState, hosts: &[Ipv4Addr]) -> Result<()> {
+    let net_iface = pnet_interface(&iface.name).context("the interface disappeared")?;
     let config = Config {
         read_timeout: Some(Duration::from_millis(100)),
+        promiscuous: false,
         ..Config::default()
     };
-    let (mut tx, mut rx) = match pnet_datalink::channel(&net_iface, config)? {
-        Channel::Ethernet(tx, rx) => (tx, rx),
-        _ => return Err("Unknown channel type".into()),
+    let (mut tx, mut rx) = match pnet_datalink::channel(&net_iface, config) {
+        Ok(Channel::Ethernet(tx, rx)) => (tx, rx),
+        Ok(_) => bail!("unsupported interface type"),
+        Err(e) => return Err(e).context("can't open a raw socket"),
     };
 
-    let hosts = subnet_hosts(iface.ip, iface.prefix_len);
-    if hosts.is_empty() {
-        return Ok(());
-    }
-
-    // Update scan status and increment missed_sweeps for all known devices
-    {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
-            let mut s = state.lock().await;
-            s.scan_status = crate::app::ScanStatus::Scanning;
-            s.sweep_count += 1;
-            let sweep = s.sweep_count;
-            s.push_log(format!(
-                "Sweep #{sweep} started on {} ({} hosts)",
-                iface.name,
-                hosts.len()
-            ));
-            for device in s.devices.values_mut() {
-                device.missed_sweeps += 1;
-                if device.missed_sweeps >= MISSED_SWEEPS_THRESHOLD {
-                    device.status = DeviceStatus::Inactive;
-                }
-            }
+    // Send from a second thread: replies must be read while requests go out,
+    // or the socket's buffer overflows on big subnets.
+    let answered = Mutex::new(HashSet::new());
+    let sending = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            let result = send_requests(tx.as_mut(), iface, hosts, &answered);
+            sending.store(false, Ordering::Release);
+            result
         });
-    }
 
-    // Send ARP requests to all hosts
-    for target_ip in &hosts {
-        let packet = build_arp_request(&iface, *target_ip);
-        tx.send_to(&packet, None);
-    }
-
-    // Listen for replies for LISTEN_DURATION_SECS
-    let deadline = std::time::Instant::now() + Duration::from_secs(LISTEN_DURATION_SECS);
-    while std::time::Instant::now() < deadline {
-        match rx.next() {
-            Ok(data) => {
-                if let Some((src_ip, src_mac)) = parse_arp_reply(data, &iface) {
-                    let vendor = lookup_vendor(&src_mac);
-                    let rt = tokio::runtime::Handle::current();
-                    rt.block_on(async {
-                        let mut s = state.lock().await;
-                        let entry = s.devices.entry(src_mac).or_insert_with(|| {
-                            let mut d = crate::app::Device::new(src_ip, src_mac, vendor.clone());
-                            if let Some(v) = vendor.as_deref() {
-                                if let Some(hint) = vendor_device_hint(v) {
-                                    d.device_type = hint;
-                                }
-                            }
-                            d
-                        });
-                        entry.ip = src_ip;
-                        entry.status = DeviceStatus::Active;
-                        entry.last_seen = chrono::Utc::now();
-                        entry.missed_sweeps = 0;
-                        if entry.vendor.is_none() {
-                            entry.vendor = vendor;
-                        }
-                        // Clamp selection when new devices appear
-                        s.clamp_selection();
-                    });
-                }
+        let received = loop {
+            if !sending.load(Ordering::Acquire) {
+                break Ok(());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-            Err(_) => break,
+            match rx.next() {
+                Ok(frame) => {
+                    let Some((ip, mac)) = parse_arp_sender(frame, iface) else {
+                        continue;
+                    };
+                    let is_target = hosts.binary_search(&ip).is_ok();
+                    if is_target && answered.lock().unwrap().insert((ip, mac)) {
+                        let at = Utc::now();
+                        shared.update(|s| s.record_sightings(&[Sighting { ip, mac, at }]));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                Err(e) => break Err(e).context("can't receive"),
+            }
+        };
+        let sent = sender.join().expect("ARP sender panicked");
+        received.and(sent.context("can't send ARP requests"))
+    })
+}
+
+fn send_requests(
+    tx: &mut dyn DataLinkSender,
+    iface: &SelectedInterface,
+    hosts: &[Ipv4Addr],
+    answered: &Mutex<HashSet<(Ipv4Addr, Mac)>>,
+) -> io::Result<()> {
+    for _ in 0..ARP_ROUNDS {
+        let answered: HashSet<Ipv4Addr> = {
+            let answered = answered.lock().unwrap();
+            answered.iter().map(|(ip, _)| *ip).collect()
+        };
+        let silent: Vec<_> = hosts.iter().filter(|ip| !answered.contains(ip)).collect();
+        for burst in silent.chunks(BURST) {
+            for ip in burst {
+                tx.send_to(&build_arp_request(iface, **ip), None)
+                    .unwrap_or(Ok(()))?;
+            }
+            std::thread::sleep(BURST_PAUSE);
         }
+        std::thread::sleep(ARP_ROUND_WAIT);
     }
-
-    {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
-            let mut s = state.lock().await;
-            s.scan_status = crate::app::ScanStatus::Done;
-            let count = s.devices.len();
-            s.push_log(format!("Sweep complete — {count} devices found"));
-        });
-    }
-
     Ok(())
 }
 
 /// Build a 42-byte ARP request packet.
 fn build_arp_request(iface: &SelectedInterface, target_ip: Ipv4Addr) -> Vec<u8> {
     let mut buf = vec![0u8; 42];
+    let (ethernet, payload) = buf.split_at_mut(14);
 
-    // Ethernet header (14 bytes)
-    let mut eth_packet = MutableEthernetPacket::new(&mut buf).unwrap();
+    let mut eth_packet = MutableEthernetPacket::new(ethernet).unwrap();
     eth_packet.set_destination(MacAddr::broadcast());
     eth_packet.set_source(MacAddr::from(iface.mac));
     eth_packet.set_ethertype(EtherTypes::Arp);
 
-    // ARP payload (28 bytes) — starts at offset 14
-    let mut arp_buf = vec![0u8; 28];
-    let mut arp_packet = MutableArpPacket::new(&mut arp_buf).unwrap();
+    let mut arp_packet = MutableArpPacket::new(payload).unwrap();
     arp_packet.set_hardware_type(ArpHardwareTypes::Ethernet);
     arp_packet.set_protocol_type(EtherTypes::Ipv4);
     arp_packet.set_hw_addr_len(6);
@@ -252,25 +247,62 @@ fn build_arp_request(iface: &SelectedInterface, target_ip: Ipv4Addr) -> Vec<u8> 
     arp_packet.set_target_hw_addr(MacAddr::zero());
     arp_packet.set_target_proto_addr(target_ip);
 
-    buf[14..].copy_from_slice(arp_packet.packet());
     buf
 }
 
-/// Parse an ARP reply from a raw Ethernet frame, returning (src_ip, src_mac) if valid.
-fn parse_arp_reply(data: &[u8], iface: &SelectedInterface) -> Option<(Ipv4Addr, [u8; 6])> {
-    let eth = EthernetPacket::new(data)?;
+/// The device that sent an ARP frame. Requests count as much as replies: both
+/// prove that the sender is there.
+fn parse_arp_sender(frame: &[u8], iface: &SelectedInterface) -> Option<(Ipv4Addr, Mac)> {
+    let eth = EthernetPacket::new(frame)?;
     if eth.get_ethertype() != EtherTypes::Arp {
         return None;
     }
     let arp = ArpPacket::new(eth.payload())?;
-    if arp.get_operation() != ArpOperations::Reply {
-        return None;
+    let mac = arp.get_sender_hw_addr().octets();
+    // Our own requests come back to us, too.
+    (mac != iface.mac).then_some((arp.get_sender_proto_addr(), mac))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface(last_octet: u8) -> SelectedInterface {
+        SelectedInterface {
+            name: "eth0".to_string(),
+            index: 1,
+            mac: [2, 0, 0, 0, 0, last_octet],
+            ip: Ipv4Addr::new(192, 168, 1, last_octet),
+            prefix_len: 24,
+        }
     }
-    // Ignore our own packets
-    let sender_mac = arp.get_sender_hw_addr().octets();
-    if sender_mac == iface.mac {
-        return None;
+
+    #[test]
+    fn arp_request_is_broadcast_and_names_the_target() {
+        let target = Ipv4Addr::new(192, 168, 1, 7);
+        let frame = build_arp_request(&iface(5), target);
+        assert_eq!(frame.len(), 42);
+        assert_eq!(frame[..6], [0xff; 6]);
+        let arp = ArpPacket::new(&frame[14..]).unwrap();
+        assert_eq!(arp.get_operation(), ArpOperations::Request);
+        assert_eq!(arp.get_target_proto_addr(), target);
     }
-    let sender_ip = arp.get_sender_proto_addr();
-    Some((sender_ip, sender_mac))
+
+    #[test]
+    fn learns_from_other_senders_but_not_from_ourselves() {
+        let frame = build_arp_request(&iface(9), Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(
+            parse_arp_sender(&frame, &iface(5)),
+            Some((Ipv4Addr::new(192, 168, 1, 9), [2, 0, 0, 0, 0, 9]))
+        );
+        assert_eq!(parse_arp_sender(&frame, &iface(9)), None);
+    }
+
+    #[test]
+    fn ignores_frames_that_are_not_arp() {
+        let mut frame = build_arp_request(&iface(9), Ipv4Addr::new(192, 168, 1, 1));
+        frame[12] = 0x86; // now an IPv6 frame
+        assert_eq!(parse_arp_sender(&frame, &iface(5)), None);
+        assert_eq!(parse_arp_sender(&frame[..20], &iface(5)), None);
+    }
 }

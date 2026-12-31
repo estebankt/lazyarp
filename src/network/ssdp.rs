@@ -72,14 +72,11 @@ fn parse_ssdp_headers(data: &str) -> (Option<String>, Option<String>) {
 
 /// Background task: listens for SSDP announcements and responds to M-SEARCH
 /// to identify smart TVs, NAS devices, routers, and printers.
-pub async fn run_ssdp_listener(state: SharedState) {
+pub async fn run_ssdp_listener(shared: SharedState, iface_ip: Ipv4Addr) {
     let socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
         Ok(s) => s,
         Err(e) => {
-            state
-                .lock()
-                .await
-                .push_log(format!("SSDP: socket creation failed: {e}"));
+            shared.log(format!("SSDP: socket creation failed: {e}"));
             return;
         }
     };
@@ -88,10 +85,7 @@ pub async fn run_ssdp_listener(state: SharedState) {
 
     let bind_addr: SocketAddr = format!("0.0.0.0:{SSDP_PORT}").parse().unwrap();
     if let Err(e) = socket.bind(&bind_addr.into()) {
-        state
-            .lock()
-            .await
-            .push_log(format!("SSDP: bind failed (port {SSDP_PORT}): {e}"));
+        shared.log(format!("SSDP: bind failed (port {SSDP_PORT}): {e}"));
         return;
     }
 
@@ -103,26 +97,17 @@ pub async fn run_ssdp_listener(state: SharedState) {
     let udp = match UdpSocket::from_std(std_socket) {
         Ok(s) => s,
         Err(e) => {
-            state
-                .lock()
-                .await
-                .push_log(format!("SSDP: tokio socket failed: {e}"));
+            shared.log(format!("SSDP: tokio socket failed: {e}"));
             return;
         }
     };
 
-    if let Err(e) = udp.join_multicast_v4(SSDP_MULTICAST_ADDR, Ipv4Addr::UNSPECIFIED) {
-        state
-            .lock()
-            .await
-            .push_log(format!("SSDP: multicast join failed: {e}"));
+    if let Err(e) = udp.join_multicast_v4(SSDP_MULTICAST_ADDR, iface_ip) {
+        shared.log(format!("SSDP: multicast join failed: {e}"));
         return;
     }
 
-    state
-        .lock()
-        .await
-        .push_log("SSDP listener started".to_string());
+    shared.log("SSDP listener started".to_string());
 
     let msearch_target: SocketAddr = format!("{SSDP_MULTICAST_ADDR}:{SSDP_PORT}")
         .parse()
@@ -187,8 +172,10 @@ pub async fn run_ssdp_listener(state: SharedState) {
                     continue;
                 }
 
-                let mut s = state.lock().await;
-                if let Some(device) = s.devices.values_mut().find(|d| d.ip == src_ip) {
+                shared.update(|s| {
+                    let Some(device) = s.device_at_mut(src_ip) else {
+                        return;
+                    };
                     if let Some(dt) = device_type {
                         if device.device_type == DeviceType::Unknown {
                             device.device_type = dt;
@@ -201,7 +188,7 @@ pub async fn run_ssdp_listener(state: SharedState) {
                     if device.http_banner.is_none() {
                         device.http_banner = server;
                     }
-                }
+                });
             }
         }
     }
