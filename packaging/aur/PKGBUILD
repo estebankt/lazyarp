@@ -10,7 +10,7 @@ depends=('gcc-libs' 'glibc')
 optdepends=('wl-clipboard: copy addresses on Wayland'
             'xclip: copy addresses on X11')
 source=("${pkgname}-v${pkgver}-x86_64-linux.tar.gz::${url}/releases/download/v${pkgver}/${pkgname}-v${pkgver}-x86_64-linux.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('535b1a544128526406e99be8967632ce0dd91ace8fdc3e98f8b92dbcf9cf8816')
 
 package() {
     install -Dm755 "lazyarp" "${pkgdir}/usr/bin/lazyarp"

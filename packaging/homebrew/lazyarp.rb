@@ -7,10 +7,10 @@ class Lazyarp < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/estebankt/lazyarp/releases/download/v#{version}/lazyarp-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "FILL_IN_AFTER_RELEASE"
+      sha256 "8f7d7f571c480a6f744be47b1dc8a48d040bba904de3874f7bc6b3e0cb6e32ea"
     else
       url "https://github.com/estebankt/lazyarp/releases/download/v#{version}/lazyarp-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "FILL_IN_AFTER_RELEASE"
+      sha256 "ba706195bafe7bec716d122e63e307bd59285ade1de798e02be1e1e2342c9846"
     end
   end
 
