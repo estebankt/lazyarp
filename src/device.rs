@@ -526,6 +526,7 @@ pub fn format_mac(mac: &Mac) -> String {
     mac.map(|octet| format!("{octet:02X}")).join(":")
 }
 
+/// Reads "00:1B:63:01:02:0F", also without leading zeros, as macOS writes it.
 pub fn parse_mac(text: &str) -> Option<Mac> {
     let octets = text.split(':').map(|octet| u8::from_str_radix(octet, 16));
     let octets: Vec<u8> = octets.collect::<Result<_, _>>().ok()?;
@@ -805,7 +806,14 @@ mod tests {
     fn mac_addresses_round_trip() {
         let mac = [0, 0x1B, 0xFF, 1, 2, 0xA0];
         assert_eq!(parse_mac(&format_mac(&mac)), Some(mac));
-        for bad in ["", "00:1B", "00:1B:FF:01:02:A0:00", "0G:00:00:00:00:00"] {
+        assert_eq!(parse_mac("0:1b:ff:1:2:a0"), Some(mac));
+        for bad in [
+            "",
+            "00:1B",
+            "00:1B:FF:01:02:A0:00",
+            "0G:00:00:00:00:00",
+            "(incomplete)",
+        ] {
             assert_eq!(parse_mac(bad), None, "{bad}");
         }
     }

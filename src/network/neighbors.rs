@@ -9,17 +9,14 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-/// An entry confirmed this recently counts, whatever state it is in now.
-const FRESH: Duration = Duration::from_secs(30);
-
+/// What the table says about an address. Addresses that didn't answer the
+/// kernel are left out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Neighbor {
     /// The device answered `age` ago.
     Confirmed { mac: Mac, age: Duration },
     /// No proof yet. The kernel is asking, or will once we send something.
     Pending,
-    /// The kernel asked and got no answer.
-    Unreachable,
 }
 
 #[cfg(target_os = "linux")]
@@ -30,6 +27,9 @@ mod linux {
     use super::*;
     use socket2::{Domain, Protocol, Socket, Type};
     use std::io::Read;
+
+    /// An entry confirmed this recently counts, whatever state it is in now.
+    const FRESH: Duration = Duration::from_secs(30);
 
     // From linux/netlink.h, linux/rtnetlink.h and linux/neighbour.h.
     const AF_NETLINK: i32 = 16;
@@ -131,8 +131,9 @@ mod linux {
             return None;
         }
         let state = u16_at(message, 8)?;
-        if state & NUD_NOARP != 0 {
-            return None; // multicast and the like, not devices
+        // NOARP is for multicast and the like, not for devices.
+        if state & (NUD_FAILED | NUD_NOARP) != 0 {
+            return None;
         }
 
         let (mut ip, mut mac, mut age) = (None, None, None);
@@ -153,7 +154,6 @@ mod linux {
 
         let age = age.unwrap_or(Duration::MAX);
         let neighbor = match mac {
-            _ if state & NUD_FAILED != 0 => Neighbor::Unreachable,
             // Pinned by the administrator; the kernel never checks these.
             Some(mac) if state & NUD_PERMANENT != 0 => Neighbor::Confirmed {
                 mac,
@@ -190,7 +190,7 @@ fn parse_arp_an(output: &str, ifname: &str) -> Vec<(Ipv4Addr, Neighbor)> {
         if words.nth(1)? != ifname {
             return None;
         }
-        let neighbor = match parse_mac(mac) {
+        let neighbor = match crate::device::parse_mac(mac) {
             Some(mac) => Neighbor::Confirmed {
                 mac,
                 age: Duration::ZERO,
@@ -200,15 +200,6 @@ fn parse_arp_an(output: &str, ifname: &str) -> Vec<(Ipv4Addr, Neighbor)> {
         Some((ip, neighbor))
     };
     output.lines().filter_map(parse).collect()
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn parse_mac(text: &str) -> Option<Mac> {
-    let octets: Vec<u8> = text
-        .split(':')
-        .map(|part| u8::from_str_radix(part, 16).ok())
-        .collect::<Option<_>>()?;
-    octets.try_into().ok()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -242,14 +233,6 @@ mod tests {
                 (ip("192.168.1.7"), Neighbor::Pending),
             ]
         );
-    }
-
-    #[test]
-    fn parse_mac_rejects_other_text() {
-        assert_eq!(parse_mac("aa:BB:0:1:2:3"), Some([0xaa, 0xbb, 0, 1, 2, 3]));
-        assert_eq!(parse_mac("aa:bb:cc"), None);
-        assert_eq!(parse_mac("xx:bb:cc:dd:ee:ff"), None);
-        assert_eq!(parse_mac("(incomplete)"), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -297,7 +280,7 @@ mod tests {
 
         #[test]
         fn only_recent_proof_counts_as_confirmed() {
-            let (reachable, stale, probe, failed) = (0x02, 0x04, 0x10, 0x20);
+            let (reachable, stale, probe) = (0x02, 0x04, 0x10);
             let confirmed = |secs| Neighbor::Confirmed {
                 mac: MAC,
                 age: Duration::from_secs(secs),
@@ -307,8 +290,6 @@ mod tests {
                 neighbor(IFINDEX, stale, 2, Some(MAC), 10),
                 neighbor(IFINDEX, stale, 3, Some(MAC), 3600),
                 neighbor(IFINDEX, probe, 4, Some(MAC), 3600),
-                neighbor(IFINDEX, failed, 5, None, 5),
-                neighbor(IFINDEX, failed, 6, Some(MAC), 5),
             ]);
             assert_eq!(
                 parsed,
@@ -317,17 +298,17 @@ mod tests {
                     (2, confirmed(10)),
                     (3, Neighbor::Pending),
                     (4, Neighbor::Pending),
-                    (5, Neighbor::Unreachable),
-                    (6, Neighbor::Unreachable),
                 ]
             );
         }
 
         #[test]
-        fn skips_other_interfaces_and_multicast() {
+        fn skips_failures_multicast_and_other_interfaces() {
             let parsed = parse(&[
                 neighbor(IFINDEX + 1, 2, 1, Some(MAC), 0),
                 neighbor(IFINDEX, 0x40, 2, Some(MAC), 0),
+                neighbor(IFINDEX, 0x20, 3, None, 5),
+                neighbor(IFINDEX, 0x20, 4, Some(MAC), 5),
             ]);
             assert_eq!(parsed, []);
         }

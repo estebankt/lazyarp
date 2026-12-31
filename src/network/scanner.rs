@@ -183,7 +183,6 @@ async fn passive_sweep(
                         sightings.push(Sighting { ip, mac, at });
                     }
                     Neighbor::Pending => waiting = true,
-                    Neighbor::Unreachable => {}
                 }
             }
             reporter.report(sightings);
