@@ -159,6 +159,9 @@ def plug_in(ip):
     return [
         f"link add {host} {address} type veth peer name {port}",
         f"link set {port} master switch up",
+        # Otherwise a question for a host that has left is copied to every port.
+        # That overflows the kernel's queue, which loses questions for others.
+        f"link set {port} type bridge_slave flood off",
         f"addr add {ip}/24 dev {host}",
         f"link set {host} up",
     ]
@@ -289,7 +292,8 @@ def main(binary):
     time.sleep(31)  # An answer from the last 30 s counts as being there.
 
     found = scan(binary, "--no-port-scan", passive=True)
-    assert found.keys() == everyone - {*gone} | {NEWCOMER}, found.keys() ^ everyone
+    everyone = everyone - {*gone} | {NEWCOMER}
+    assert found.keys() == everyone, found.keys() ^ everyone
     new = [ip for ip, device in found.items() if device["is_new"]]
     assert new == [NEWCOMER], new
     assert found[NEWCOMER]["open_ports"] is None
