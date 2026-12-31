@@ -19,6 +19,7 @@ pub enum EventAction {
     Quit,
     TriggerPortScan(std::net::Ipv4Addr),
     YankIp(std::net::Ipv4Addr),
+    ClearDevices,
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -148,6 +149,41 @@ async fn event_loop(
                             });
                         });
                     }
+                    EventAction::ClearDevices => {
+                        let passive = {
+                            let mut s = state.lock().await;
+                            s.devices.clear();
+                            s.selected_index = None;
+                            s.rescan_notify.notify_one();
+                            s.passive_mode
+                        };
+                        if passive {
+                            state.lock().await.push_log(
+                                "Device list cleared. Run with elevated privileges to also flush the kernel ARP cache.".to_string(),
+                            );
+                        } else {
+                            let state_clone = std::sync::Arc::clone(&state);
+                            tokio::task::spawn_blocking(move || {
+                                let result = std::process::Command::new("ip")
+                                    .args(["neigh", "flush", "all"])
+                                    .output();
+                                let rt = tokio::runtime::Handle::current();
+                                rt.block_on(async {
+                                    let msg = match result {
+                                        Ok(out) if out.status.success() => {
+                                            "Device list cleared. Kernel ARP cache flushed.".to_string()
+                                        }
+                                        Ok(out) => format!(
+                                            "Device list cleared. ARP flush failed: {}",
+                                            String::from_utf8_lossy(&out.stderr).trim()
+                                        ),
+                                        Err(e) => format!("Device list cleared. ARP flush error: {e}"),
+                                    };
+                                    state_clone.lock().await.push_log(msg);
+                                });
+                            });
+                        }
+                    }
                     EventAction::Continue => {}
                 }
             }
@@ -190,6 +226,21 @@ async fn handle_event(event: Event, state: &SharedState) -> EventAction {
                 s.clamp_selection();
             }
             _ => {}
+        }
+        return EventAction::Continue;
+    }
+
+    // Confirm-clear dialog
+    if s.confirm_clear {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                s.confirm_clear = false;
+                drop(s);
+                return EventAction::ClearDevices;
+            }
+            _ => {
+                s.confirm_clear = false;
+            }
         }
         return EventAction::Continue;
     }
@@ -265,6 +316,10 @@ async fn handle_event(event: Event, state: &SharedState) -> EventAction {
                 drop(s);
                 return EventAction::YankIp(ip);
             }
+        }
+
+        KeyCode::Char('C') => {
+            s.confirm_clear = true;
         }
 
         _ => {}

@@ -132,6 +132,7 @@ pub struct AppState {
     pub sweep_count: u64,
     pub rescan_notify: Arc<tokio::sync::Notify>,
     pub passive_mode: bool,
+    pub confirm_clear: bool,
 }
 
 impl AppState {
@@ -151,6 +152,7 @@ impl AppState {
             sweep_count: 0,
             rescan_notify,
             passive_mode,
+            confirm_clear: false,
         }
     }
 
