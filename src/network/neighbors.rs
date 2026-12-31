@@ -3,7 +3,7 @@
 //! On Linux it is read over netlink instead of from /proc/net/arp: that file
 //! also lists devices that left long ago, and doesn't say which ones those are.
 
-use crate::app::Mac;
+use crate::device::Mac;
 use crate::network::interface::SelectedInterface;
 use std::io;
 use std::net::Ipv4Addr;
@@ -354,6 +354,7 @@ mod tests {
                 mac: [0; 6],
                 ip: Ipv4Addr::LOCALHOST,
                 prefix_len: 8,
+                gateway: None,
             };
             assert_eq!(read_neighbors(&loopback).unwrap(), []);
         }

@@ -1,6 +1,6 @@
 //! Finding the network interface to scan.
 
-use crate::app::{format_mac, Mac};
+use crate::device::{format_mac, Mac};
 use anyhow::{bail, Context, Result};
 use ipnetwork::IpNetwork;
 use pnet_datalink::NetworkInterface;
@@ -13,6 +13,8 @@ pub struct SelectedInterface {
     pub mac: Mac,
     pub ip: Ipv4Addr,
     pub prefix_len: u8,
+    /// The router that leads out of this network.
+    pub gateway: Option<Ipv4Addr>,
 }
 
 /// An interface that could be scanned: it is up and has a MAC and an IPv4 address.
@@ -149,6 +151,7 @@ fn candidate(iface: &NetworkInterface, routes: &[DefaultRoute]) -> Option<Candid
             mac,
             ip: network.ip(),
             prefix_len: network.prefix(),
+            gateway: route.map(|r| r.gateway).filter(|g| !g.is_unspecified()),
         },
         default_metric: route.map(|r| r.metric),
         is_virtual: is_virtual(&iface.name),
@@ -235,6 +238,15 @@ fn default_routes() -> Vec<DefaultRoute> {
     Vec::new()
 }
 
+/// The name of this machine.
+pub fn own_hostname() -> Option<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").or_else(|_| {
+        let output = std::process::Command::new("hostname").output()?;
+        Ok::<_, std::io::Error>(String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    name.ok().map(|n| n.trim().to_string())
+}
+
 /// Whether we may open a raw socket (needs root or cap_net_raw on Linux).
 pub fn can_open_raw_socket(name: &str) -> Result<bool> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
@@ -255,6 +267,12 @@ pub fn pnet_interface(name: &str) -> Option<NetworkInterface> {
 }
 
 impl SelectedInterface {
+    /// Whether an address belongs to this network.
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let mask = subnet_mask(self.prefix_len);
+        u32::from(ip) & mask == u32::from(self.ip) & mask
+    }
+
     /// Every other address in the subnet of the given size around our own.
     pub fn neighbours(&self, prefix_len: u8) -> Vec<Ipv4Addr> {
         subnet_hosts(self.ip, prefix_len)
@@ -264,17 +282,36 @@ impl SelectedInterface {
     }
 }
 
+fn subnet_mask(prefix_len: u8) -> u32 {
+    u32::MAX
+        .checked_shl(32 - u32::from(prefix_len.min(32)))
+        .unwrap_or(0)
+}
+
 /// All host addresses in a subnet, without the network and broadcast address.
 fn subnet_hosts(ip: Ipv4Addr, prefix_len: u8) -> Vec<Ipv4Addr> {
-    let host_bits = 32 - u32::from(prefix_len.min(32));
-    let mask = u32::MAX.checked_shl(host_bits).unwrap_or(0);
+    let mask = subnet_mask(prefix_len);
     let first = u32::from(ip) & mask;
     let last = first | !mask;
-    match host_bits {
-        0 => Vec::new(),
+    match prefix_len {
+        32.. => Vec::new(),
         // A /31 link has two hosts and no network or broadcast address.
-        1 => vec![first.into(), last.into()],
+        31 => vec![first.into(), last.into()],
         _ => (first + 1..last).map(Ipv4Addr::from).collect(),
+    }
+}
+
+#[cfg(test)]
+impl SelectedInterface {
+    pub fn example() -> Self {
+        SelectedInterface {
+            name: "eth0".to_string(),
+            index: 1,
+            mac: [2, 0, 0, 0, 0, 5],
+            ip: Ipv4Addr::new(192, 168, 1, 5),
+            prefix_len: 24,
+            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+        }
     }
 }
 
@@ -286,9 +323,9 @@ mod tests {
         SelectedInterface {
             name: name.to_string(),
             index,
-            mac: [2, 0, 0, 0, 0, 1],
             ip: ip.parse().unwrap(),
             prefix_len,
+            ..SelectedInterface::example()
         }
     }
 
@@ -385,9 +422,20 @@ mod tests {
 
     #[test]
     fn neighbours_leave_out_our_own_address() {
-        let hosts = iface("eth0", 1, "192.168.1.25", 24).neighbours(24);
+        let hosts = iface("eth0", 1, "192.168.1.77", 24).neighbours(24);
         assert_eq!(hosts.len(), 253);
-        assert!(!hosts.contains(&"192.168.1.25".parse().unwrap()));
+        assert!(!hosts.contains(&"192.168.1.77".parse().unwrap()));
+    }
+
+    #[test]
+    fn contains_only_its_own_subnet() {
+        let contains =
+            |prefix, ip: &str| iface("eth0", 1, "10.1.2.3", prefix).contains(ip.parse().unwrap());
+        assert!(contains(24, "10.1.2.254"));
+        assert!(!contains(24, "10.1.3.1"));
+        assert!(contains(8, "10.200.0.1"));
+        assert!(contains(0, "8.8.8.8"));
+        assert!(!contains(32, "10.1.2.4"));
     }
 
     #[test]

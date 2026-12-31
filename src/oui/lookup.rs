@@ -1,9 +1,18 @@
-use crate::app::DeviceType;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
 // Embedded at compile time — path is relative to this source file
 static OUI_CSV: &[u8] = include_bytes!("../../assets/oui.csv");
+
+/// Entries that don't name a vendor: one who asked not to be listed, and
+/// blocks shared by many small ones.
+const UNNAMED: &[&str] = &["Private", "IEEE Registration Authority"];
+
+/// Prefixes that virtual machines and containers use without being registered.
+const VIRTUAL: &[(&[u8], &str)] = &[
+    (&[0x52, 0x54, 0x00], "QEMU virtual machine"),
+    (&[0x02, 0x42], "Docker container"),
+];
 
 /// Global OUI map: 6-char uppercase hex prefix → vendor name
 static OUI_MAP: Lazy<HashMap<String, String>> = Lazy::new(|| {
@@ -17,7 +26,7 @@ static OUI_MAP: Lazy<HashMap<String, String>> = Lazy::new(|| {
         // IEEE CSV columns: Registry, Assignment, Organization Name, Organization Address
         if let (Some(assignment), Some(org)) = (record.get(1), record.get(2)) {
             let key = assignment.trim().to_uppercase();
-            if key.len() == 6 {
+            if key.len() == 6 && !UNNAMED.contains(&org.trim()) {
                 map.insert(key, org.trim().to_string());
             }
         }
@@ -33,54 +42,18 @@ pub fn preload() {
 /// Look up the vendor name for a MAC address.
 /// `mac` should be a 6-byte array.
 pub fn lookup_vendor(mac: &[u8; 6]) -> Option<String> {
+    if let Some((_, name)) = VIRTUAL.iter().find(|(prefix, _)| mac.starts_with(prefix)) {
+        return Some(name.to_string());
+    }
     let prefix = format!("{:02X}{:02X}{:02X}", mac[0], mac[1], mac[2]);
     OUI_MAP.get(&prefix).cloned()
 }
 
-/// Infer a device type from the vendor/manufacturer name.
-pub fn vendor_device_hint(vendor: &str) -> Option<DeviceType> {
-    let v = vendor.to_lowercase();
-
-    if v.contains("raspberry pi") {
-        return Some(DeviceType::Computer);
-    }
-    if v.contains("tp-link")
-        || v.contains("netgear")
-        || v.contains("asus")
-        || v.contains("cisco")
-        || v.contains("ubiquiti")
-        || v.contains("mikrotik")
-        || v.contains("zyxel")
-        || v.contains("d-link")
-        || v.contains("belkin")
-        || v.contains("linksys")
-    {
-        return Some(DeviceType::Router);
-    }
-    if v.contains("canon")
-        || v.contains("hewlett packard")
-        || v.contains("hp inc")
-        || v.contains("brother")
-        || v.contains("epson")
-        || v.contains("lexmark")
-        || v.contains("xerox")
-        || v.contains("ricoh")
-        || v.contains("samsung print")
-    {
-        return Some(DeviceType::Printer);
-    }
-    if v.contains("synology")
-        || v.contains("qnap")
-        || v.contains("buffalo")
-        || v.contains("western digital")
-    {
-        return Some(DeviceType::Nas);
-    }
-    if v.contains("nest labs") || v.contains("ring") {
-        return Some(DeviceType::IoT);
-    }
-
-    None
+/// Every vendor in the table, with repetitions.
+#[cfg(test)]
+pub fn all_vendors() -> impl Iterator<Item = &'static str> {
+    let registered = OUI_MAP.values().map(String::as_str);
+    registered.chain(VIRTUAL.iter().map(|(_, name)| *name))
 }
 
 #[cfg(test)]
@@ -117,42 +90,13 @@ mod tests {
     }
 
     #[test]
-    fn vendor_hint_router() {
-        assert_eq!(
-            vendor_device_hint("TP-Link Technologies"),
-            Some(DeviceType::Router)
-        );
-        assert_eq!(vendor_device_hint("Netgear Inc."), Some(DeviceType::Router));
-        assert_eq!(vendor_device_hint("ASUS"), Some(DeviceType::Router));
+    fn virtual_machines_have_no_registered_prefix() {
+        let vendor = lookup_vendor(&[0x52, 0x54, 0x00, 1, 2, 3]);
+        assert_eq!(vendor.as_deref(), Some("QEMU virtual machine"));
     }
 
     #[test]
-    fn vendor_hint_printer() {
-        assert_eq!(vendor_device_hint("Canon Inc."), Some(DeviceType::Printer));
-        assert_eq!(vendor_device_hint("HP Inc"), Some(DeviceType::Printer));
-        assert_eq!(
-            vendor_device_hint("Epson America"),
-            Some(DeviceType::Printer)
-        );
-    }
-
-    #[test]
-    fn vendor_hint_nas() {
-        assert_eq!(vendor_device_hint("Synology Inc."), Some(DeviceType::Nas));
-        assert_eq!(vendor_device_hint("QNAP Systems"), Some(DeviceType::Nas));
-    }
-
-    #[test]
-    fn vendor_hint_unknown() {
-        assert_eq!(vendor_device_hint("Apple, Inc."), None);
-        assert_eq!(vendor_device_hint("Samsung Electronics"), None);
-    }
-
-    #[test]
-    fn vendor_hint_raspberry_pi() {
-        assert_eq!(
-            vendor_device_hint("Raspberry Pi Foundation"),
-            Some(DeviceType::Computer)
-        );
+    fn unnamed_entries_are_left_out() {
+        assert!(all_vendors().all(|v| !UNNAMED.contains(&v)));
     }
 }

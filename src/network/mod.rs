@@ -1,6 +1,11 @@
+mod dns;
+mod http;
 pub mod interface;
 pub mod mdns;
-pub mod neighbors;
+mod neighbors;
 pub mod port_scanner;
+pub mod rdns;
 pub mod scanner;
+mod schedule;
 pub mod ssdp;
+mod udp;

@@ -1,17 +1,21 @@
 //! Application state: the device list, the selection and the log.
 
-use crate::oui::lookup::{lookup_vendor, vendor_device_hint};
+use crate::device::{Device, DeviceStatus, Finding, Mac, PortScan};
+use crate::network::interface::SelectedInterface;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 
 /// A device that misses this many sweeps in a row is shown as inactive.
 const MISSED_SWEEPS_THRESHOLD: u8 = 2;
 const MAX_LOG_ENTRIES: usize = 200;
 
-pub type Mac = [u8; 6];
+/// How long and how many findings wait for their device to turn up.
+const EARLY_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_EARLY: usize = 1024;
 
 /// Handle to the state shared by the scanner, the listeners and the TUI.
 ///
@@ -66,7 +70,9 @@ impl SharedState {
         self.update(|s| s.push_log(message));
     }
 
+    /// Sweep now, and ask every device for its details again.
     pub fn request_rescan(&self) {
+        self.update(|s| s.identify_round += 1);
         self.inner.rescan.notify_one();
     }
 
@@ -75,130 +81,12 @@ impl SharedState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum DeviceStatus {
-    Active,
-    Inactive,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum DeviceType {
-    #[default]
-    Unknown,
-    Router,
-    Phone,
-    Computer,
-    #[allow(dead_code)]
-    Tablet,
-    Printer,
-    SmartTV,
-    IoT,
-    Nas,
-    AccessPoint,
-}
-
-impl DeviceType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            DeviceType::Unknown => "Unknown",
-            DeviceType::Router => "Router",
-            DeviceType::Phone => "Phone",
-            DeviceType::Computer => "Computer",
-            DeviceType::Tablet => "Tablet",
-            DeviceType::Printer => "Printer",
-            DeviceType::SmartTV => "Smart TV",
-            DeviceType::IoT => "IoT",
-            DeviceType::Nas => "NAS",
-            DeviceType::AccessPoint => "Access Point",
-        }
-    }
-
-    pub fn tag(&self) -> &'static str {
-        match self {
-            DeviceType::Unknown => "❓",
-            DeviceType::Router => "🌐",
-            DeviceType::Phone => "📱",
-            DeviceType::Computer => "💻",
-            DeviceType::Tablet => "📟",
-            DeviceType::Printer => "🖨",
-            DeviceType::SmartTV => "📺",
-            DeviceType::IoT => "💡",
-            DeviceType::Nas => "🗄",
-            DeviceType::AccessPoint => "📡",
-        }
-    }
-}
-
-/// Where a device stands with the port scanner.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum PortScan {
-    #[default]
-    Idle,
-    /// Asked for with `Enter`; starts as soon as there is a free slot.
-    Requested,
-    Running,
-}
-
 /// Proof that a device is on the network: it answered from `ip` at `at`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sighting {
     pub ip: Ipv4Addr,
     pub mac: Mac,
     pub at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Device {
-    pub ip: Ipv4Addr,
-    /// Every address this device answered from in the last sweep that saw it.
-    pub seen_ips: Vec<Ipv4Addr>,
-    pub mac: Mac,
-    pub mac_str: String,
-    pub vendor: Option<String>,
-    pub status: DeviceStatus,
-    pub last_seen: DateTime<Utc>,
-    /// Number of the last sweep that saw this device.
-    last_sweep: u64,
-    missed_sweeps: u8,
-    pub port_scan: PortScan,
-    /// Open ports, or `None` until the first scan finishes.
-    pub open_ports: Option<Vec<u16>>,
-    pub hostname: Option<String>,
-    pub device_type: DeviceType,
-    pub mdns_services: Vec<String>,
-    pub os_hint: Option<String>,
-    pub http_banner: Option<String>,
-}
-
-impl Device {
-    pub fn new(ip: Ipv4Addr, mac: Mac, vendor: Option<String>) -> Self {
-        let device_type = vendor
-            .as_deref()
-            .and_then(vendor_device_hint)
-            .unwrap_or_default();
-        Device {
-            ip,
-            seen_ips: vec![ip],
-            mac,
-            mac_str: format_mac(&mac),
-            vendor,
-            status: DeviceStatus::Active,
-            last_seen: Utc::now(),
-            last_sweep: 0,
-            missed_sweeps: 0,
-            port_scan: PortScan::Idle,
-            open_ports: None,
-            hostname: None,
-            device_type,
-            mdns_services: Vec::new(),
-            os_hint: None,
-            http_banner: None,
-        }
-    }
-}
-
-pub fn format_mac(mac: &Mac) -> String {
-    mac.map(|octet| format!("{octet:02X}")).join(":")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -226,10 +114,22 @@ pub struct LogEntry {
     pub message: String,
 }
 
+/// Something learned about an address before its device was seen.
+struct Early {
+    ip: Ipv4Addr,
+    at: Instant,
+    finding: Finding,
+}
+
 pub struct AppState {
     pub devices: HashMap<Mac, Device>,
     pub scan_status: ScanStatus,
-    pub interface_name: String,
+    pub iface: SelectedInterface,
+    /// What this machine calls itself.
+    pub own_hostname: Option<String>,
+    /// Goes up when devices should be asked for their details again.
+    pub identify_round: u64,
+    early: Vec<Early>,
     pub logs: Vec<LogEntry>,
     /// The selected device, not its row: rows shift as devices come and go.
     selected: Option<Mac>,
@@ -240,11 +140,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(interface_name: String, passive_mode: bool) -> Self {
+    pub fn new(iface: SelectedInterface, passive_mode: bool) -> Self {
         AppState {
             devices: HashMap::new(),
             scan_status: ScanStatus::Idle,
-            interface_name,
+            iface,
+            own_hostname: None,
+            identify_round: 0,
+            early: Vec::new(),
             logs: Vec::new(),
             selected: None,
             filter: String::new(),
@@ -254,25 +157,34 @@ impl AppState {
         }
     }
 
-    /// Returns devices sorted by IP, filtered by the current filter string.
+    /// The devices that match the filter, sorted by IP.
     pub fn visible_devices(&self) -> Vec<&Device> {
-        let filter = self.filter.to_lowercase();
         let mut devices: Vec<&Device> = self
             .devices
             .values()
-            .filter(|d| {
-                let matches = |text: &str| text.to_lowercase().contains(&filter);
-                filter.is_empty()
-                    || d.seen_ips.iter().any(|ip| matches(&ip.to_string()))
-                    || matches(&d.ip.to_string())
-                    || matches(&d.mac_str)
-                    || matches(d.vendor.as_deref().unwrap_or(""))
-                    || matches(d.hostname.as_deref().unwrap_or(""))
-                    || matches(d.device_type.as_str())
-            })
+            .filter(|d| self.matches_filter(d))
             .collect();
         devices.sort_by_key(|d| (d.ip, d.mac));
         devices
+    }
+
+    fn matches_filter(&self, device: &Device) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let filter = self.filter.to_lowercase();
+        let matches = |text: &str| text.to_lowercase().contains(&filter);
+        let texts = [
+            Some(device.mac_str.as_str()),
+            Some(device.vendor_label()),
+            Some(device.verdict().kind.as_str()),
+            device.name(),
+            device.hostname(),
+            device.model.as_deref(),
+            device.os(),
+        ];
+        let mut ips = device.seen_ips.iter().chain([&device.ip]);
+        texts.into_iter().flatten().any(matches) || ips.any(|ip| matches(&ip.to_string()))
     }
 
     pub fn push_log(&mut self, message: impl Into<String>) {
@@ -294,20 +206,29 @@ impl AppState {
     }
 
     pub fn record_sightings(&mut self, sightings: &[Sighting]) {
-        for sighting in sightings {
-            let device = self.devices.entry(sighting.mac).or_insert_with(|| {
-                Device::new(sighting.ip, sighting.mac, lookup_vendor(&sighting.mac))
-            });
+        for &Sighting { ip, mac, at } in sightings {
+            let device = self
+                .devices
+                .entry(mac)
+                .or_insert_with(|| Device::new(ip, mac));
             if device.last_sweep != self.sweep_count {
                 device.last_sweep = self.sweep_count;
                 device.seen_ips.clear();
             }
-            if !device.seen_ips.contains(&sighting.ip) {
-                device.seen_ips.push(sighting.ip);
+            if !device.seen_ips.contains(&ip) {
+                device.seen_ips.push(ip);
             }
             device.status = DeviceStatus::Active;
             device.missed_sweeps = 0;
-            device.last_seen = device.last_seen.max(sighting.at);
+            device.last_seen = device.last_seen.max(at);
+
+            if self.iface.gateway == Some(ip) {
+                device.mark_gateway();
+            }
+            if self.iface.mac == mac {
+                device.mark_this_machine(self.own_hostname.as_deref());
+            }
+            self.apply_early_findings(ip);
         }
         self.ensure_selection();
     }
@@ -349,16 +270,51 @@ impl AppState {
     /// Forget every device. The next sweep finds the ones that are still here.
     pub fn clear_devices(&mut self) {
         self.devices.clear();
+        self.early.clear();
         self.selected = None;
     }
 
     /// The device currently using `ip`. An address can move from one device to
     /// another, so the one seen last wins.
-    pub fn device_at_mut(&mut self, ip: Ipv4Addr) -> Option<&mut Device> {
+    fn device_at(&mut self, ip: Ipv4Addr) -> Option<&mut Device> {
         self.devices
             .values_mut()
+            .filter(|d| d.status == DeviceStatus::Active)
             .filter(|d| d.ip == ip || d.seen_ips.contains(&ip))
             .max_by_key(|d| (d.last_sweep, d.last_seen))
+    }
+
+    // --- Identification ---
+
+    /// Take in what a listener learned about the device at `ip`. Answers often
+    /// arrive before the sweep gets to the device; they are kept until it does.
+    pub fn record_finding(&mut self, ip: Ipv4Addr, finding: Finding) {
+        if finding.is_empty() {
+            return;
+        }
+        if let Some(device) = self.device_at(ip) {
+            device.learn(finding);
+            return;
+        }
+        let at = Instant::now();
+        self.early.retain(|e| at - e.at < EARLY_LIFETIME);
+        if self.early.len() < MAX_EARLY {
+            self.early.push(Early { ip, at, finding });
+        }
+    }
+
+    fn apply_early_findings(&mut self, ip: Ipv4Addr) {
+        let (mine, others) = std::mem::take(&mut self.early)
+            .into_iter()
+            .partition::<Vec<_>, _>(|e| e.ip == ip);
+        self.early = others;
+        if let Some(device) = self.device_at(ip) {
+            for early in mine {
+                if early.at.elapsed() < EARLY_LIFETIME {
+                    device.learn(early.finding);
+                }
+            }
+        }
     }
 
     // --- Selection ---
@@ -372,10 +328,8 @@ impl AppState {
     }
 
     pub fn selected_device(&self) -> Option<&Device> {
-        let selected = self.selected?;
-        self.visible_devices()
-            .into_iter()
-            .find(|d| d.mac == selected)
+        let device = self.devices.get(&self.selected?)?;
+        self.matches_filter(device).then_some(device)
     }
 
     pub fn select_next(&mut self) {
@@ -401,7 +355,7 @@ impl AppState {
 
     /// Select the first visible device if the current selection isn't visible.
     pub fn ensure_selection(&mut self) {
-        if self.selected_index().is_none() {
+        if self.selected_device().is_none() {
             self.selected = self.visible_devices().first().map(|d| d.mac);
         }
     }
@@ -440,34 +394,46 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
 
-    fn make_state() -> AppState {
-        AppState::new("eth0".to_string(), false)
+    /// Belongs to no vendor, so it hints at nothing.
+    pub fn mac(last_octet: u8) -> Mac {
+        [0xFC, 0xFF, 0xFF, 0, 0, last_octet]
     }
 
-    fn sighting(ip: &str, last_mac_octet: u8) -> Sighting {
+    pub fn empty_state() -> AppState {
+        AppState::new(SelectedInterface::example(), false)
+    }
+
+    pub fn sighting(ip: &str, last_mac_octet: u8) -> Sighting {
         Sighting {
             ip: ip.parse().unwrap(),
-            mac: [0, 0, 0, 0, 0, last_mac_octet],
+            mac: mac(last_mac_octet),
             at: Utc::now(),
         }
     }
 
     /// A state after one sweep that saw the given (ip, last MAC octet) pairs.
-    fn state_with(devices: &[(&str, u8)]) -> AppState {
-        let mut state = make_state();
+    pub fn state_with(devices: &[(&str, u8)]) -> AppState {
+        let mut state = empty_state();
         sweep(&mut state, devices);
         state
     }
 
-    fn sweep(state: &mut AppState, devices: &[(&str, u8)]) {
+    pub fn sweep(state: &mut AppState, devices: &[(&str, u8)]) {
         state.begin_sweep();
         let sightings: Vec<_> = devices.iter().map(|&(ip, m)| sighting(ip, m)).collect();
         state.record_sightings(&sightings);
         state.finish_sweep();
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+    use crate::device::{DeviceType, Name};
 
     fn visible_ips(state: &AppState) -> Vec<String> {
         let visible = state.visible_devices();
@@ -478,16 +444,20 @@ mod tests {
         state.selected_device().map(|d| d.ip.to_string())
     }
 
+    fn called(hostname: &str) -> Finding {
+        Finding {
+            hostname: Some(Name::new(hostname, 40)),
+            ..Finding::default()
+        }
+    }
+
     fn device_mut(state: &mut AppState, last_mac_octet: u8) -> &mut Device {
-        state
-            .devices
-            .get_mut(&[0, 0, 0, 0, 0, last_mac_octet])
-            .unwrap()
+        state.devices.get_mut(&mac(last_mac_octet)).unwrap()
     }
 
     #[test]
     fn visible_devices_empty() {
-        assert!(make_state().visible_devices().is_empty());
+        assert!(empty_state().visible_devices().is_empty());
     }
 
     #[test]
@@ -525,9 +495,11 @@ mod tests {
     #[test]
     fn filter_by_hostname() {
         let mut state = state_with(&[("192.168.1.1", 1), ("192.168.1.2", 2)]);
-        device_mut(&mut state, 1).hostname = Some("iphone-test".to_string());
-        state.filter = "iphone".to_string();
+        state.record_finding("192.168.1.1".parse().unwrap(), called("iphone-test"));
+        state.filter = "iPhone".to_string();
         assert_eq!(visible_ips(&state), ["192.168.1.1"]);
+        state.filter = "phone".to_string();
+        assert_eq!(visible_ips(&state).len(), 1, "by type");
     }
 
     #[test]
@@ -620,8 +592,67 @@ mod tests {
     fn reused_address_belongs_to_the_device_seen_last() {
         let mut state = state_with(&[("192.168.1.8", 1)]);
         sweep(&mut state, &[("192.168.1.8", 2)]);
-        let device = state.device_at_mut("192.168.1.8".parse().unwrap()).unwrap();
-        assert_eq!(device.mac[5], 2);
+        let ip = "192.168.1.8".parse().unwrap();
+        state.record_finding(ip, called("tv"));
+        assert_eq!(device_mut(&mut state, 1).name(), None);
+        assert_eq!(device_mut(&mut state, 2).name(), Some("tv"));
+    }
+
+    #[test]
+    fn early_answers_wait_for_their_device() {
+        let mut state = empty_state();
+        state.record_finding("192.168.1.8".parse().unwrap(), called("tv"));
+        sweep(&mut state, &[("192.168.1.7", 7)]);
+        sweep(&mut state, &[("192.168.1.7", 7), ("192.168.1.8", 8)]);
+        assert_eq!(device_mut(&mut state, 7).name(), None);
+        assert_eq!(device_mut(&mut state, 8).name(), Some("tv"));
+        assert!(state.early.is_empty());
+    }
+
+    #[test]
+    fn answers_do_not_go_to_a_device_that_left() {
+        let mut state = state_with(&[("192.168.1.8", 1)]);
+        sweep(&mut state, &[]);
+        sweep(&mut state, &[]);
+        // Someone new got the address, but the sweep hasn't seen them yet.
+        state.record_finding("192.168.1.8".parse().unwrap(), called("tv"));
+        sweep(&mut state, &[("192.168.1.8", 2)]);
+        assert_eq!(device_mut(&mut state, 1).name(), None);
+        assert_eq!(device_mut(&mut state, 2).name(), Some("tv"));
+    }
+
+    #[test]
+    fn strangers_cannot_fill_the_memory() {
+        let mut state = empty_state();
+        for i in 0..5000_u32 {
+            state.record_finding(Ipv4Addr::from(i), called("x"));
+        }
+        assert_eq!(state.early.len(), MAX_EARLY);
+    }
+
+    #[test]
+    fn knows_the_gateway_and_this_machine() {
+        let mut state = empty_state();
+        state.own_hostname = Some("workstation".to_string());
+        let own = Sighting {
+            ip: state.iface.ip,
+            mac: state.iface.mac,
+            at: Utc::now(),
+        };
+        state.begin_sweep();
+        state.record_sightings(&[own, sighting("192.168.1.1", 1), sighting("192.168.1.7", 7)]);
+
+        let gateway = device_mut(&mut state, 1);
+        assert!(gateway.is_gateway && !gateway.is_this_machine);
+        assert_eq!(gateway.verdict().kind, DeviceType::Router);
+
+        let me = &state.devices[&own.mac];
+        assert!(me.is_this_machine && !me.is_gateway);
+        assert_eq!(me.name(), Some("workstation"));
+        assert_eq!(me.verdict().kind, DeviceType::Computer);
+
+        let other = device_mut(&mut state, 7);
+        assert!(!other.is_gateway && !other.is_this_machine);
     }
 
     #[test]
@@ -633,15 +664,14 @@ mod tests {
         assert_eq!(state.next_port_scan(), None);
 
         let device = state.devices.get_mut(&mac).unwrap();
-        device.port_scan = PortScan::Idle;
-        device.open_ports = Some(vec![]);
+        device.finish_port_scan(vec![], None);
         assert_eq!(state.next_port_scan(), None);
     }
 
     #[test]
     fn enter_scans_again_but_never_twice_at_once() {
         let mut state = state_with(&[("192.168.1.1", 1)]);
-        device_mut(&mut state, 1).open_ports = Some(vec![80]);
+        device_mut(&mut state, 1).finish_port_scan(vec![80], None);
         assert_eq!(state.next_port_scan(), None);
 
         state.request_port_scan();
@@ -652,7 +682,7 @@ mod tests {
 
     #[test]
     fn push_log_ring_buffer() {
-        let mut state = make_state();
+        let mut state = empty_state();
         for i in 0..250 {
             state.push_log(format!("message {i}"));
         }

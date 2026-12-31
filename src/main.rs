@@ -1,14 +1,18 @@
 mod app;
 mod cli;
+mod device;
+mod identify;
 mod network;
 mod oui;
 mod tui;
 mod ui;
 
 use app::{AppState, SharedState};
-use network::interface::{can_open_raw_socket, describe_interfaces, select_interface};
+use network::interface::{
+    can_open_raw_socket, describe_interfaces, own_hostname, select_interface,
+};
 use network::scanner::{run_scanner, ScanMode};
-use network::{mdns, port_scanner, ssdp};
+use network::{mdns, port_scanner, rdns, ssdp};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -65,10 +69,13 @@ async fn run(options: cli::Options) -> anyhow::Result<()> {
     // Parsing the vendor table takes a moment; do it before a device needs it.
     std::thread::spawn(oui::lookup::preload);
 
-    let shared = SharedState::new(AppState::new(iface.name.clone(), mode == ScanMode::Passive));
+    let mut state = AppState::new(iface.clone(), mode == ScanMode::Passive);
+    state.own_hostname = own_hostname();
+    let shared = SharedState::new(state);
     tokio::spawn(run_scanner(iface.clone(), shared.clone(), mode));
-    tokio::spawn(mdns::run_mdns_listener(shared.clone(), iface.ip));
-    tokio::spawn(ssdp::run_ssdp_listener(shared.clone(), iface.ip));
+    tokio::spawn(mdns::run_mdns(shared.clone(), iface.clone()));
+    tokio::spawn(ssdp::run_ssdp(shared.clone(), iface.clone()));
+    tokio::spawn(rdns::run_reverse_dns(shared.clone(), iface));
     tokio::spawn(port_scanner::run_port_scans(shared.clone()));
 
     tui::run(shared).await

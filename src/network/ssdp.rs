@@ -1,243 +1,264 @@
-use crate::app::{DeviceType, SharedState};
-use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{Ipv4Addr, SocketAddr};
+//! Finding UPnP devices and reading their descriptions.
+
+use crate::app::SharedState;
+use crate::device::{Finding, Name};
+use crate::identify;
+use crate::network::http;
+use crate::network::interface::SelectedInterface;
+use crate::network::schedule::Schedule;
+use crate::network::udp;
+use anyhow::{Context, Result};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 use tokio::net::UdpSocket;
+use tokio::time::{sleep_until, Instant};
 
-const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
-const SSDP_PORT: u16 = 1900;
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
+const PORT: u16 = 1900;
 
-const MSEARCH: &[u8] = b"M-SEARCH * HTTP/1.1\r\n\
-HOST: 239.255.255.250:1900\r\n\
-MAN: \"ssdp:discover\"\r\n\
-MX: 3\r\n\
-ST: ssdp:all\r\n\
-\r\n";
+const TTL: u32 = 2;
 
-/// Infer device type from an SSDP SERVER: header value.
-fn server_to_type(server: &str) -> Option<(DeviceType, Option<String>)> {
-    let s = server.to_lowercase();
-    if s.contains("roku") {
-        return Some((DeviceType::SmartTV, Some("Roku OS".to_string())));
+/// What to search for. Some TVs don't answer to "all", only to the protocol
+/// for launching apps on them.
+const TARGETS: [&str; 2] = ["ssdp:all", "urn:dial-multiscreen-org:service:dial:1"];
+
+/// How long to wait after asking devices directly before asking by multicast.
+const KNOCK_TIME: Duration = Duration::from_millis(500);
+/// Limit for how many descriptions strangers can make us fetch.
+const MAX_DESCRIPTIONS: usize = 1024;
+
+pub async fn run_ssdp(shared: SharedState, iface: SelectedInterface) {
+    if let Err(e) = listen(&shared, &iface).await {
+        shared.log(format!("UPnP search stopped: {e:#}"));
     }
-    if s.contains("chromecast") || (s.contains("google") && s.contains("cast")) {
-        return Some((DeviceType::SmartTV, Some("ChromecastOS".to_string())));
-    }
-    if (s.contains("samsung") || s.contains("lg") || s.contains("sony")) && s.contains("tv") {
-        return Some((DeviceType::SmartTV, None));
-    }
-    if s.contains("synology") {
-        return Some((DeviceType::Nas, None));
-    }
-    if s.contains("qnap") {
-        return Some((DeviceType::Nas, None));
-    }
-    if s.contains("openwrt") || s.contains("dd-wrt") {
-        return Some((DeviceType::Router, None));
-    }
-    if s.contains("printer") || s.contains("canon") || s.contains(" hp ") || s.contains("/hp") {
-        return Some((DeviceType::Printer, None));
-    }
-    None
 }
 
-/// Infer device type from an SSDP NT: (notification type) header value.
-fn nt_to_type(nt: &str) -> Option<DeviceType> {
-    let s = nt.to_lowercase();
-    if s.contains("mediarenderer") || s.contains("mediaplayer") {
-        return Some(DeviceType::SmartTV);
-    }
-    if s.contains(":printer:") {
-        return Some(DeviceType::Printer);
-    }
-    if s.contains("internetgatewaydevice") || s.contains(":router:") {
-        return Some(DeviceType::Router);
-    }
-    None
-}
-
-/// Parse SERVER and NT header values from a raw SSDP message.
-fn parse_ssdp_headers(data: &str) -> (Option<String>, Option<String>) {
-    let mut server = None;
-    let mut nt = None;
-    for line in data.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with("server:") && server.is_none() {
-            server = Some(line[7..].trim().to_string());
-        } else if lower.starts_with("nt:") && nt.is_none() {
-            nt = Some(line[3..].trim().to_string());
-        }
-    }
-    (server, nt)
-}
-
-/// Background task: listens for SSDP announcements and responds to M-SEARCH
-/// to identify smart TVs, NAS devices, routers, and printers.
-pub async fn run_ssdp_listener(shared: SharedState, iface_ip: Ipv4Addr) {
-    let socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-        Ok(s) => s,
+async fn listen(shared: &SharedState, iface: &SelectedInterface) -> Result<()> {
+    let search = udp::open(iface.ip, TTL).context("can't open a UDP socket")?;
+    let announcements = match udp::join(iface.ip, GROUP, PORT, TTL) {
+        Ok(socket) => Some(socket),
         Err(e) => {
-            shared.log(format!("SSDP: socket creation failed: {e}"));
-            return;
+            shared.log(format!("Not listening for UPnP announcements: {e}"));
+            None
         }
     };
 
-    let _ = socket.set_reuse_address(true);
+    let mut fetched = HashSet::new();
+    let mut schedule = Schedule::new(shared);
+    let mut multicast_at: Option<Instant> = None;
+    let (mut search_buffer, mut announcement_buffer) = ([0; 4096], [0; 4096]);
 
-    let bind_addr: SocketAddr = format!("0.0.0.0:{SSDP_PORT}").parse().unwrap();
-    if let Err(e) = socket.bind(&bind_addr.into()) {
-        shared.log(format!("SSDP: bind failed (port {SSDP_PORT}): {e}"));
-        return;
-    }
-
-    let std_socket: std::net::UdpSocket = socket.into();
-    if std_socket.set_nonblocking(true).is_err() {
-        return;
-    }
-
-    let udp = match UdpSocket::from_std(std_socket) {
-        Ok(s) => s,
-        Err(e) => {
-            shared.log(format!("SSDP: tokio socket failed: {e}"));
-            return;
-        }
-    };
-
-    if let Err(e) = udp.join_multicast_v4(SSDP_MULTICAST_ADDR, iface_ip) {
-        shared.log(format!("SSDP: multicast join failed: {e}"));
-        return;
-    }
-
-    shared.log("SSDP listener started".to_string());
-
-    let msearch_target: SocketAddr = format!("{SSDP_MULTICAST_ADDR}:{SSDP_PORT}")
-        .parse()
-        .unwrap();
-
-    // Send initial M-SEARCH to discover existing devices
-    let _ = udp.send_to(MSEARCH, msearch_target).await;
-
-    // Subsequent M-SEARCHes every 60 seconds (first tick delayed by 60s)
-    let mut msearch_interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + tokio::time::Duration::from_secs(60),
-        tokio::time::Duration::from_secs(60),
-    );
-
-    let mut buf = [0u8; 4096];
     loop {
-        tokio::select! {
-            _ = msearch_interval.tick() => {
-                let _ = udp.send_to(MSEARCH, msearch_target).await;
+        let received = tokio::select! {
+            result = search.recv_from(&mut search_buffer) => {
+                result.map(|(len, sender)| (&search_buffer[..len], sender))
             }
-            result = udp.recv_from(&mut buf) => {
-                let (len, peer) = match result {
-                    Ok(x) => x,
-                    Err(_) => continue,
-                };
-
-                let src_ip = match peer.ip() {
-                    std::net::IpAddr::V4(ip) => ip,
-                    _ => continue,
-                };
-
-                let data = match std::str::from_utf8(&buf[..len]) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-
-                // Only process NOTIFY alive messages and HTTP 200 OK responses
-                let is_notify = data.starts_with("NOTIFY") && data.contains("ssdp:alive");
-                let is_response = data.starts_with("HTTP/1.1 200") || data.starts_with("HTTP/1.0 200");
-                if !is_notify && !is_response {
-                    continue;
-                }
-
-                let (server, nt) = parse_ssdp_headers(data);
-
-                let mut device_type: Option<DeviceType> = None;
-                let mut os_hint: Option<String> = None;
-
-                if let Some(ref s) = server {
-                    if let Some((dt, oh)) = server_to_type(s) {
-                        device_type = Some(dt);
-                        os_hint = oh;
-                    }
-                }
-                if device_type.is_none() {
-                    if let Some(ref n) = nt {
-                        device_type = nt_to_type(n);
-                    }
-                }
-
-                if device_type.is_none() && server.is_none() {
-                    continue;
-                }
-
-                shared.update(|s| {
-                    let Some(device) = s.device_at_mut(src_ip) else {
-                        return;
-                    };
-                    if let Some(dt) = device_type {
-                        if device.device_type == DeviceType::Unknown {
-                            device.device_type = dt;
-                        }
-                    }
-                    if device.os_hint.is_none() {
-                        device.os_hint = os_hint;
-                    }
-                    // Store SERVER header as a banner signal if we don't have one yet
-                    if device.http_banner.is_none() {
-                        device.http_banner = server;
-                    }
-                });
+            result = udp::receive(announcements.as_ref(), &mut announcement_buffer) => {
+                result.map(|(len, sender)| (&announcement_buffer[..len], sender))
             }
+            due = schedule.next() => {
+                if due.starts_over {
+                    fetched.clear();
+                }
+                // Search by multicast, but knock on every door first. A
+                // firewall drops answers to a multicast because it can't tell
+                // what they belong to. Once we have sent something to a device
+                // directly, its answers get through.
+                for ip in due.devices {
+                    ask(&search, ip).await;
+                }
+                multicast_at.get_or_insert(Instant::now() + KNOCK_TIME);
+                continue;
+            }
+            _ = sleep_until(multicast_at.unwrap_or_else(Instant::now)), if multicast_at.is_some() => {
+                multicast_at = None;
+                ask(&search, GROUP).await;
+                continue;
+            }
+        };
+
+        let Ok((packet, sender)) = received else {
+            // Rare, and it passes. But don't spin if it doesn't.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let IpAddr::V4(sender) = sender.ip() else {
+            continue;
+        };
+        if !iface.contains(sender) {
+            continue;
+        }
+        let Some((finding, location)) = read(&String::from_utf8_lossy(packet)) else {
+            continue;
+        };
+        if !finding.is_empty() {
+            shared.update(|s| s.record_finding(sender, finding));
+        }
+        let Some((ip, port, path)) = location.as_deref().and_then(http::split_url) else {
+            continue;
+        };
+        // Only follow links back to the device itself.
+        if ip == sender
+            && fetched.len() < MAX_DESCRIPTIONS
+            && fetched.insert((ip, port, path.to_string()))
+        {
+            let (shared, path) = (shared.clone(), path.to_string());
+            tokio::spawn(async move {
+                if let Some(response) = http::get(ip, port, &path).await {
+                    let finding = read_description(&response.body);
+                    shared.update(|s| s.record_finding(ip, finding));
+                }
+            });
         }
     }
+}
+
+async fn ask(socket: &UdpSocket, to: Ipv4Addr) {
+    for target in TARGETS {
+        let _ = socket
+            .send_to(&search_request(to, target), (to, PORT))
+            .await;
+    }
+}
+
+fn search_request(to: Ipv4Addr, target: &str) -> Vec<u8> {
+    format!(
+        "M-SEARCH * HTTP/1.1\r\n\
+         HOST: {to}:{PORT}\r\n\
+         MAN: \"ssdp:discover\"\r\n\
+         MX: 2\r\n\
+         ST: {target}\r\n\
+         \r\n"
+    )
+    .into_bytes()
+}
+
+/// What an announcement or search result says, and where its description is.
+fn read(message: &str) -> Option<(Finding, Option<String>)> {
+    let first_line = message.lines().next()?;
+    let is_result = first_line.starts_with("HTTP/1.") && first_line.contains(" 200");
+    let is_alive = first_line.starts_with("NOTIFY")
+        && http::header(message, "nts").is_some_and(|nts| nts.eq_ignore_ascii_case("ssdp:alive"));
+    if !is_result && !is_alive {
+        return None;
+    }
+    let mut finding = Finding::default();
+    for header in ["st", "nt"] {
+        if let Some(urn) = http::header(message, header) {
+            finding.evidence.extend(identify::from_upnp_type(urn));
+        }
+    }
+    if let Some(server) = http::header(message, "server") {
+        finding.evidence.extend(identify::from_upnp_server(server));
+    }
+    Some((finding, http::header(message, "location").map(String::from)))
+}
+
+/// Reads the first device in a UPnP description, which is the main one.
+fn read_description(xml: &str) -> Finding {
+    let manufacturer = xml_value(xml, "manufacturer");
+    let mut evidence = Vec::new();
+    if let Some(urn) = xml_value(xml, "deviceType") {
+        evidence.extend(identify::from_upnp_type(&urn));
+    }
+    let model = match (xml_value(xml, "modelName"), xml_value(xml, "modelNumber")) {
+        // The number often repeats part of the name, or is a version.
+        (Some(name), Some(number)) if number.len() >= 4 && !name.contains(&number) => {
+            Some(format!("{name} {number}"))
+        }
+        (name, number) => name.or(number),
+    };
+    Finding {
+        friendly_name: xml_value(xml, "friendlyName").map(|name| Name::new(&name, 30)),
+        manufacturer,
+        model,
+        evidence,
+        ..Finding::default()
+    }
+}
+
+/// The text of the first `<tag>` in a document.
+fn xml_value(xml: &str, tag: &str) -> Option<String> {
+    let (_, rest) = xml.split_once(&format!("<{tag}>"))?;
+    let (value, _) = rest.split_once(&format!("</{tag}>"))?;
+    let value = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::{Device, DeviceType};
 
-    #[test]
-    fn server_roku() {
-        let (dt, os) = server_to_type("Roku/9.2 UPnP/1.0 Roku/9.2").unwrap();
-        assert_eq!(dt, DeviceType::SmartTV);
-        assert_eq!(os, Some("Roku OS".to_string()));
+    fn device_with(finding: Finding) -> Device {
+        let mut device = Device::example();
+        device.learn(finding);
+        device
     }
 
     #[test]
-    fn server_synology() {
-        let (dt, _) = server_to_type("Synology DiskStation").unwrap();
-        assert_eq!(dt, DeviceType::Nas);
-    }
-
-    #[test]
-    fn server_openwrt() {
-        let (dt, _) = server_to_type("OpenWrt/21.02 UPnP/1.1 MiniUPnPd/2.2.1").unwrap();
-        assert_eq!(dt, DeviceType::Router);
-    }
-
-    #[test]
-    fn nt_mediarenderer() {
+    fn search_result_from_a_router() {
+        let message = "HTTP/1.1 200 OK\r\n\
+             CACHE-CONTROL: max-age=120\r\n\
+             ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+             EXT:\r\n\
+             SERVER: ACME_Router UPnP/1.1 MiniUPnPd/2.2.0\r\n\
+             LOCATION: http://192.168.1.1:5000/rootDesc.xml\r\n\r\n";
+        let (finding, location) = read(message).unwrap();
         assert_eq!(
-            nt_to_type("urn:schemas-upnp-org:device:MediaRenderer:1"),
-            Some(DeviceType::SmartTV)
+            location.as_deref(),
+            Some("http://192.168.1.1:5000/rootDesc.xml")
         );
+        assert_eq!(device_with(finding).verdict().kind, DeviceType::Router);
     }
 
     #[test]
-    fn nt_gateway() {
-        assert_eq!(
-            nt_to_type("urn:schemas-upnp-org:device:InternetGatewayDevice:1"),
-            Some(DeviceType::Router)
-        );
+    fn announcements_count_only_while_alive() {
+        let notify = |nts: &str| {
+            format!(
+                "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNTS: {nts}\r\n\
+                 NT: urn:schemas-upnp-org:device:Printer:1\r\n\r\n"
+            )
+        };
+        let (finding, _) = read(&notify("ssdp:alive")).unwrap();
+        assert_eq!(device_with(finding).verdict().kind, DeviceType::Printer);
+        assert!(read(&notify("ssdp:byebye")).is_none());
     }
 
     #[test]
-    fn parse_headers_notify() {
-        let msg = "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nSERVER: Synology DiskStation\r\nNT: urn:schemas-upnp-org:device:Basic:1\r\n\r\n";
-        let (server, nt) = parse_ssdp_headers(msg);
-        assert_eq!(server.as_deref(), Some("Synology DiskStation"));
-        assert_eq!(nt.as_deref(), Some("urn:schemas-upnp-org:device:Basic:1"));
+    fn ignores_other_peoples_searches() {
+        let search = String::from_utf8(search_request(GROUP, TARGETS[0])).unwrap();
+        assert!(read(&search).is_none());
+        assert!(read("").is_none());
+    }
+
+    #[test]
+    fn reads_a_device_description() {
+        let xml = "<?xml version=\"1.0\"?>\n<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\
+             <device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
+             <friendlyName>[TV] Ana &amp; Ben&apos;s TV</friendlyName>\
+             <manufacturer>Samsung Electronics</manufacturer>\
+             <modelName>QN65Q80</modelName><modelNumber>1.0</modelNumber>\
+             <deviceList><device><friendlyName>Inner</friendlyName></device></deviceList>\
+             </device></root>";
+        let device = device_with(read_description(xml));
+        assert_eq!(device.name(), Some("[TV] Ana & Ben's TV"));
+        assert_eq!(device.model.as_deref(), Some("QN65Q80"));
+        assert_eq!(device.vendor.as_deref(), Some("Samsung Electronics"));
+        assert_eq!(device.verdict().kind, DeviceType::SmartTV);
+    }
+
+    #[test]
+    fn description_without_a_device_says_nothing() {
+        assert!(read_description("<html>404</html>").is_empty());
+        assert!(read_description("<friendlyName>unfinished").is_empty());
     }
 }

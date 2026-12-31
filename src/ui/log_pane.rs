@@ -30,7 +30,7 @@ pub fn render_log_pane(f: &mut Frame, state: &AppState, area: Rect) {
         Span::raw(" lazyarp "),
         scan_indicator,
         Span::styled(
-            format!(" iface: {} ", state.interface_name),
+            format!(" iface: {} ", state.iface.name),
             Style::default().fg(Color::Gray),
         ),
         mode_tag,

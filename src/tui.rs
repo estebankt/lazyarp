@@ -166,23 +166,12 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{PortScan, Sighting};
-    use chrono::Utc;
+    use crate::app::testing::{sighting, state_with};
+    use crate::device::PortScan;
 
-    fn state_with_devices(last_octets: &[u8]) -> AppState {
-        let mut state = AppState::new("eth0".to_string(), true);
-        state.begin_sweep();
-        let sightings: Vec<_> = last_octets
-            .iter()
-            .map(|&n| Sighting {
-                ip: Ipv4Addr::new(192, 168, 1, n),
-                mac: [0, 0, 0, 0, 0, n],
-                at: Utc::now(),
-            })
-            .collect();
-        state.record_sightings(&sightings);
-        state.finish_sweep();
-        state
+    /// Two devices, with the first one selected.
+    fn two_devices() -> AppState {
+        state_with(&[("192.168.1.5", 5), ("192.168.1.9", 9)])
     }
 
     fn press(state: &mut AppState, key: KeyCode) -> Action {
@@ -197,13 +186,9 @@ mod tests {
 
     #[test]
     fn yank_copies_the_selected_device_after_rows_shift() {
-        let mut state = state_with_devices(&[5, 9]);
+        let mut state = two_devices();
         press(&mut state, KeyCode::Char('j'));
-        state.record_sightings(&[Sighting {
-            ip: Ipv4Addr::new(192, 168, 1, 1),
-            mac: [0, 0, 0, 0, 0, 1],
-            at: Utc::now(),
-        }]);
+        state.record_sightings(&[sighting("192.168.1.1", 1)]);
         assert_eq!(
             press(&mut state, KeyCode::Char('y')),
             Action::YankIp(Ipv4Addr::new(192, 168, 1, 9))
@@ -212,7 +197,7 @@ mod tests {
 
     #[test]
     fn clearing_needs_a_yes() {
-        let mut state = state_with_devices(&[5]);
+        let mut state = state_with(&[("192.168.1.5", 5)]);
         press(&mut state, KeyCode::Char('C'));
         assert_eq!(press(&mut state, KeyCode::Char('n')), Action::None);
         assert_eq!(state.devices.len(), 1);
@@ -225,7 +210,7 @@ mod tests {
 
     #[test]
     fn letters_go_into_the_filter_while_typing_one() {
-        let mut state = state_with_devices(&[5, 9]);
+        let mut state = two_devices();
         press(&mut state, KeyCode::Char('/'));
         type_text(&mut state, "1.9q");
         assert_eq!(state.filter, "1.9q");
@@ -242,7 +227,7 @@ mod tests {
 
     #[test]
     fn clearing_a_filter_without_matches_selects_a_device_again() {
-        let mut state = state_with_devices(&[5]);
+        let mut state = state_with(&[("192.168.1.5", 5)]);
         press(&mut state, KeyCode::Char('/'));
         type_text(&mut state, "nothing");
         press(&mut state, KeyCode::Enter);
@@ -253,7 +238,7 @@ mod tests {
 
     #[test]
     fn enter_requests_a_port_scan() {
-        let mut state = state_with_devices(&[5]);
+        let mut state = state_with(&[("192.168.1.5", 5)]);
         press(&mut state, KeyCode::Enter);
         assert_eq!(
             state.selected_device().unwrap().port_scan,
@@ -264,7 +249,7 @@ mod tests {
     #[test]
     fn ctrl_c_quits_from_every_mode() {
         for mode in [Mode::Normal, Mode::Filter, Mode::ConfirmClear] {
-            let mut state = state_with_devices(&[]);
+            let mut state = state_with(&[]);
             state.mode = mode;
             let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
             assert_eq!(handle_key(&mut state, ctrl_c), Action::Quit);

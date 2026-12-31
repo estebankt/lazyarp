@@ -1,6 +1,7 @@
 //! Finding the devices on the subnet, over and over.
 
-use crate::app::{Mac, SharedState, Sighting};
+use crate::app::{SharedState, Sighting};
+use crate::device::Mac;
 use crate::network::interface::{pnet_interface, SelectedInterface};
 use crate::network::neighbors::{read_neighbors, Neighbor};
 use anyhow::{bail, Context, Result};
@@ -84,6 +85,8 @@ pub async fn run_scanner(iface: SelectedInterface, shared: SharedState, mode: Sc
 
         shared.update(|s| match result {
             Ok(()) => {
+                // Show at least ourselves on an empty network.
+                s.record_sightings(&[this_machine(&iface)]);
                 s.finish_sweep();
                 let active = s.active_count();
                 s.push_log(format!("Sweep #{sweep} complete: {active} devices online"));
@@ -101,12 +104,60 @@ pub async fn run_scanner(iface: SelectedInterface, shared: SharedState, mode: Sc
     }
 }
 
+/// We don't answer our own requests, but we are on the network, too.
+fn this_machine(iface: &SelectedInterface) -> Sighting {
+    Sighting {
+        ip: iface.ip,
+        mac: iface.mac,
+        at: Utc::now(),
+    }
+}
+
+/// Passes on what one sweep finds, each device once.
+struct Reporter<'a> {
+    iface: &'a SelectedInterface,
+    shared: &'a SharedState,
+    round: u64,
+    reported: HashSet<(Ipv4Addr, Mac)>,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(iface: &'a SelectedInterface, shared: &'a SharedState) -> Self {
+        Reporter {
+            iface,
+            shared,
+            round: 0,
+            reported: HashSet::new(),
+        }
+    }
+
+    fn report(&mut self, mut sightings: Vec<Sighting>) {
+        // The list may have been cleared in the middle of the sweep.
+        let round = self.shared.lock().identify_round;
+        if self.round != round {
+            self.round = round;
+            self.reported.clear();
+        }
+        let is_first = self.reported.is_empty();
+        sightings.retain(|s| self.reported.insert((s.ip, s.mac)));
+        if sightings.is_empty() {
+            return;
+        }
+        // Not earlier: the first device in the list gets selected, and that
+        // should be the one at the top.
+        if is_first {
+            sightings.push(this_machine(self.iface));
+        }
+        self.shared.update(|s| s.record_sightings(&sightings));
+    }
+}
+
 async fn passive_sweep(
     iface: &SelectedInterface,
     shared: &SharedState,
     hosts: &[Ipv4Addr],
 ) -> Result<()> {
-    let mut reported = HashSet::new();
+    let mut reporter = Reporter::new(iface, shared);
 
     for batch in hosts.chunks(PASSIVE_BATCH) {
         for burst in batch.chunks(BURST) {
@@ -133,18 +184,14 @@ async fn passive_sweep(
                 }
                 match neighbor {
                     Neighbor::Confirmed { mac, age } => {
-                        if reported.insert((ip, mac)) {
-                            let at = Utc::now() - age;
-                            sightings.push(Sighting { ip, mac, at });
-                        }
+                        let at = Utc::now() - age;
+                        sightings.push(Sighting { ip, mac, at });
                     }
                     Neighbor::Pending => waiting = true,
                     Neighbor::Unreachable => {}
                 }
             }
-            if !sightings.is_empty() {
-                shared.update(|s| s.record_sightings(&sightings));
-            }
+            reporter.report(sightings);
             if !waiting || Instant::now() >= deadline {
                 break;
             }
@@ -178,6 +225,7 @@ fn active_sweep(iface: &SelectedInterface, shared: &SharedState, hosts: &[Ipv4Ad
             result
         });
 
+        let mut reporter = Reporter::new(iface, shared);
         let received = loop {
             if !sending.load(Ordering::Acquire) {
                 break Ok(());
@@ -187,10 +235,10 @@ fn active_sweep(iface: &SelectedInterface, shared: &SharedState, hosts: &[Ipv4Ad
                     let Some((ip, mac)) = parse_arp_sender(frame, iface) else {
                         continue;
                     };
-                    let is_target = hosts.binary_search(&ip).is_ok();
-                    if is_target && answered.lock().unwrap().insert((ip, mac)) {
+                    if hosts.binary_search(&ip).is_ok() {
+                        answered.lock().unwrap().insert(ip);
                         let at = Utc::now();
-                        shared.update(|s| s.record_sightings(&[Sighting { ip, mac, at }]));
+                        reporter.report(vec![Sighting { ip, mac, at }]);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
@@ -206,13 +254,10 @@ fn send_requests(
     tx: &mut dyn DataLinkSender,
     iface: &SelectedInterface,
     hosts: &[Ipv4Addr],
-    answered: &Mutex<HashSet<(Ipv4Addr, Mac)>>,
+    answered: &Mutex<HashSet<Ipv4Addr>>,
 ) -> io::Result<()> {
     for _ in 0..ARP_ROUNDS {
-        let answered: HashSet<Ipv4Addr> = {
-            let answered = answered.lock().unwrap();
-            answered.iter().map(|(ip, _)| *ip).collect()
-        };
+        let answered = answered.lock().unwrap().clone();
         let silent: Vec<_> = hosts.iter().filter(|ip| !answered.contains(ip)).collect();
         for burst in silent.chunks(BURST) {
             for ip in burst {
@@ -266,14 +311,13 @@ fn parse_arp_sender(frame: &[u8], iface: &SelectedInterface) -> Option<(Ipv4Addr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::AppState;
 
     fn iface(last_octet: u8) -> SelectedInterface {
         SelectedInterface {
-            name: "eth0".to_string(),
-            index: 1,
             mac: [2, 0, 0, 0, 0, last_octet],
             ip: Ipv4Addr::new(192, 168, 1, last_octet),
-            prefix_len: 24,
+            ..SelectedInterface::example()
         }
     }
 
@@ -286,6 +330,27 @@ mod tests {
         let arp = ArpPacket::new(&frame[14..]).unwrap();
         assert_eq!(arp.get_operation(), ArpOperations::Request);
         assert_eq!(arp.get_target_proto_addr(), target);
+    }
+
+    #[test]
+    fn reports_each_device_once_and_ourselves_along_with_the_first() {
+        let own = SelectedInterface::example();
+        let shared = SharedState::new(AppState::new(own.clone(), true));
+        let mut reporter = Reporter::new(&own, &shared);
+        reporter.report(vec![]);
+        assert!(shared.lock().devices.is_empty());
+
+        let first = this_machine(&iface(3));
+        reporter.report(vec![first]);
+        assert_eq!(shared.lock().devices.len(), 2);
+        assert_eq!(shared.lock().selected_device().unwrap().mac, first.mac);
+
+        shared.update(|s| s.clear_devices());
+        reporter.report(vec![first]);
+        assert!(shared.lock().devices.is_empty());
+        shared.request_rescan();
+        reporter.report(vec![first]);
+        assert_eq!(shared.lock().devices.len(), 2);
     }
 
     #[test]
